@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { MusicSection, UstNote, UstValidationIssue } from '../types/ust';
 import { midiToFreq, midiToNoteName, secToTicks } from '../utils/musicTheory';
+import { useI18n } from '../i18n';
 
 interface RightInspectorProps {
   selectedNotes: UstNote[];
@@ -31,6 +32,7 @@ interface RightInspectorProps {
   onSplitNote: (noteId: string) => void;
   onMergeWithNextNote: (noteId: string) => void;
   onShiftLyrics: (direction: 'left' | 'right') => void;
+  onDistributeNoteChars?: (noteId: string) => void;
   onSelectPhrase: () => void;
   onUpdateSection: (sectionId: string, patch: Partial<MusicSection>) => void;
   onOpenExport: () => void;
@@ -50,10 +52,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onSplitNote,
   onMergeWithNextNote,
   onShiftLyrics,
+  onDistributeNoteChars,
   onSelectPhrase,
   onUpdateSection,
   onOpenExport,
 }) => {
+  const { t } = useI18n();
   const primaryNote = selectedNotes.length === 1 ? selectedNotes[0] : null;
   const errorCount = validationIssues.filter((i) => i.severity === 'error').length;
   const warnCount = validationIssues.filter((i) => i.severity === 'warning').length;
@@ -75,14 +79,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     <aside className="w-72 xl:w-80 shrink-0 bg-[#121622] border-l border-slate-800/80 flex flex-col h-full overflow-y-auto">
       <div className="px-4 py-3 border-b border-slate-800/80 flex items-center justify-between">
         <h2 className="text-xs font-semibold tracking-wide text-slate-300">
-          조교 · 음표 인스펙터
+          {t('inspectorTitle')}
         </h2>
         <span className="text-[11px] font-mono tabular-nums text-slate-500">
           {selectedNotes.length > 0
-            ? `${selectedNotes.length}개 음표 선택`
+            ? `${selectedNotes.length}${t('selectedCountSuffix')}`
             : selectedSection
             ? selectedSection.name
-            : '선택 없음'}
+            : t('noSelection')}
         </span>
       </div>
 
@@ -100,17 +104,17 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   ? 'bg-blue-600/20 border-blue-500/50 text-blue-200'
                   : 'bg-[#0B0D14] border-slate-800 text-slate-400 hover:text-slate-200'
               }`}
-              title="AI 재분석 시 이 음표 보호"
+              title={t('protectTitle')}
             >
               {primaryNote.userModified ? (
                 <>
                   <Lock className="w-3 h-3" />
-                  <span>편집 보호됨</span>
+                  <span>{t('protectedLabel')}</span>
                 </>
               ) : (
                 <>
                   <Unlock className="w-3 h-3" />
-                  <span>보호 해제</span>
+                  <span>{t('unprotectedLabel')}</span>
                 </>
               )}
             </button>
@@ -119,15 +123,15 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <button
                 type="button"
                 onClick={onSelectPhrase}
-                title="같은 프레이즈 전체 선택"
+                title={t('selectSamePhraseTitle')}
                 className="px-1.5 py-1 text-[10px] text-slate-300 hover:text-white hover:bg-slate-800 rounded"
               >
-                프레이즈
+                {t('phraseBtn')}
               </button>
               <button
                 type="button"
                 onClick={onDuplicateSelectedNotes}
-                title="음표 복제"
+                title={t('duplicateNoteTitle')}
                 className="p-1.5 text-slate-400 hover:text-slate-100 hover:bg-slate-800 rounded"
               >
                 <Copy className="w-3.5 h-3.5" />
@@ -135,7 +139,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <button
                 type="button"
                 onClick={() => onSplitNote(primaryNote.id)}
-                title="음표 2분할"
+                title={t('splitNoteTitle')}
                 className="p-1.5 text-slate-400 hover:text-slate-100 hover:bg-slate-800 rounded"
               >
                 <Scissors className="w-3.5 h-3.5" />
@@ -143,7 +147,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <button
                 type="button"
                 onClick={() => onMergeWithNextNote(primaryNote.id)}
-                title="다음 음표와 연결/합치기"
+                title={t('mergeNoteTitle')}
                 className="p-1.5 text-slate-400 hover:text-slate-100 hover:bg-slate-800 rounded"
               >
                 <Merge className="w-3.5 h-3.5" />
@@ -151,7 +155,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <button
                 type="button"
                 onClick={onDeleteSelectedNotes}
-                title="음표 삭제 (Delete)"
+                title={t('deleteNoteTitle')}
                 className="p-1.5 text-slate-400 hover:text-rose-400 hover:bg-slate-800 rounded"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -170,7 +174,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <label className="text-[11px] font-medium text-slate-400">
-                음정 (Pitch / NoteNum)
+                {t('pitchFieldLabel')}
               </label>
               {primaryNote.originalMidi !== undefined &&
                 primaryNote.originalMidi !== primaryNote.midi && (
@@ -180,7 +184,11 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     className="inline-flex items-center gap-1 text-[10px] text-amber-300 hover:text-amber-200"
                   >
                     <RotateCcw className="w-2.5 h-2.5" />
-                    <span>원본({midiToNoteName(primaryNote.originalMidi)}) 복원</span>
+                    <span>
+                      {t('restoreOrigPrefix')}
+                      {midiToNoteName(primaryNote.originalMidi)}
+                      {t('restoreOrigSuffix')}
+                    </span>
                   </button>
                 )}
             </div>
@@ -194,7 +202,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   {midiToFreq(primaryNote.midi).toFixed(1)} Hz
                   {primaryNote.originalMidi !== undefined && (
                     <span className="ml-2 text-slate-600">
-                      (원본 {midiToNoteName(primaryNote.originalMidi)})
+                      {t('origNotePrefix')}
+                      {midiToNoteName(primaryNote.originalMidi)})
                     </span>
                   )}
                 </div>
@@ -209,7 +218,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     })
                   }
                   className="p-1 bg-slate-800/80 hover:bg-slate-700 text-slate-200 rounded"
-                  title="반음 내리기"
+                  title={t('semiDownTitle')}
                 >
                   <Minus className="w-3 h-3" />
                 </button>
@@ -222,7 +231,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     })
                   }
                   className="p-1 bg-slate-800/80 hover:bg-slate-700 text-slate-200 rounded"
-                  title="반음 올리기"
+                  title={t('semiUpTitle')}
                 >
                   <Plus className="w-3 h-3" />
                 </button>
@@ -233,31 +242,45 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           {/* Lyric, Pronunciation, Alias + Shift Left/Right */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-medium text-slate-400">가사 · 발음 이동</span>
+              <span className="text-[11px] font-medium text-slate-400">
+                {t('lyricShiftHeader')}
+              </span>
               <div className="flex items-center gap-1">
+                {onDistributeNoteChars && Array.from(primaryNote.lyric.trim()).length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => onDistributeNoteChars(primaryNote.id)}
+                    className="px-1.5 py-0.5 rounded bg-blue-600/20 border border-blue-500/50 hover:bg-blue-600/30 text-[10px] font-medium text-blue-200 whitespace-nowrap"
+                    title={t('distributeCharsTitle')}
+                  >
+                    {t('distributeCharsBtn')}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onShiftLyrics('left')}
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0B0D14] border border-slate-800 hover:border-slate-700 text-[10px] text-slate-300"
-                  title="선택 음표부터 가사를 앞 음표로 1칸 이동"
+                  title={t('lyricLeftTitle')}
                 >
                   <ArrowLeft className="w-3 h-3" />
-                  <span>앞으로</span>
+                  <span>{t('shiftPrev')}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => onShiftLyrics('right')}
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0B0D14] border border-slate-800 hover:border-slate-700 text-[10px] text-slate-300"
-                  title="선택 음표부터 가사를 뒤 음표로 1칸 밀기"
+                  title={t('lyricRightTitle')}
                 >
-                  <span>뒤로</span>
+                  <span>{t('shiftNext')}</span>
                   <ArrowRight className="w-3 h-3" />
                 </button>
               </div>
             </div>
 
             <div>
-              <label className="block text-[10px] text-slate-500 mb-0.5">가사 (Display Lyric)</label>
+              <label className="block text-[10px] text-slate-500 mb-0.5">
+                {t('displayLyricLabel')}
+              </label>
               <input
                 type="text"
                 value={primaryNote.lyric}
@@ -268,7 +291,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               />
             </div>
             <div>
-              <label className="block text-[10px] text-slate-500 mb-0.5">발음 기호 (Phoneme)</label>
+              <label className="block text-[10px] text-slate-500 mb-0.5">
+                {t('phonemeLabel')}
+              </label>
               <input
                 type="text"
                 value={primaryNote.pronunciation}
@@ -284,7 +309,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             </div>
             <div>
               <label className="block text-[10px] text-slate-500 mb-0.5">
-                UTAU Alias (내보내기 Lyric=)
+                {t('utauAliasLabel')}
               </label>
               <input
                 type="text"
@@ -303,10 +328,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
           {/* Timing */}
           <div className="space-y-1.5">
-            <label className="block text-[11px] font-medium text-slate-400">타이밍 및 길이</label>
+            <label className="block text-[11px] font-medium text-slate-400">
+              {t('timingHeader')}
+            </label>
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <span className="block text-[10px] text-slate-500 mb-0.5">시작 (초)</span>
+                <span className="block text-[10px] text-slate-500 mb-0.5">
+                  {t('startSecLabel')}
+                </span>
                 <input
                   type="number"
                   step="0.01"
@@ -326,7 +355,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 />
               </div>
               <div>
-                <span className="block text-[10px] text-slate-500 mb-0.5">종료 (초)</span>
+                <span className="block text-[10px] text-slate-500 mb-0.5">
+                  {t('endSecLabel')}
+                </span>
                 <input
                   type="number"
                   step="0.01"
@@ -342,18 +373,38 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 />
               </div>
             </div>
-            <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-400 bg-[#0B0D14] border border-slate-800/70 rounded px-2.5 py-1">
-              <span>{(primaryNote.endSec - primaryNote.startSec).toFixed(3)}s</span>
-              <span>
-                {Math.max(1, secToTicks(primaryNote.endSec - primaryNote.startSec, bpm))} ticks
-              </span>
-            </div>
+            {(() => {
+              const dur = Math.max(0.01, primaryNote.endSec - primaryNote.startSec);
+              const beatsDur = (dur * bpm) / 60;
+              const lengthLabel =
+                dur < 0.14
+                  ? t('lenStaccato')
+                  : dur < 0.25
+                  ? t('lenShort')
+                  : dur < 0.5
+                  ? t('lenMedium')
+                  : t('lenSustained');
+              const badgeColor =
+                dur < 0.14
+                  ? 'text-amber-300'
+                  : dur >= 0.5
+                  ? 'text-cyan-300'
+                  : 'text-slate-300';
+              return (
+                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-400 bg-[#0B0D14] border border-slate-800/70 rounded px-2.5 py-1.5">
+                  <span>
+                    {dur.toFixed(3)}s · {beatsDur.toFixed(2)}{t('beatsSuffix')}
+                  </span>
+                  <span className={badgeColor}>{lengthLabel}</span>
+                </div>
+              );
+            })()}
           </div>
 
           {/* Consonant/Vowel Timing & Mode2 Pitch Curve & Vibrato */}
           <div className="space-y-2.5 pt-2 border-t border-slate-800/60">
             <span className="block text-[11px] font-semibold text-slate-300">
-              발음 타이밍 · 피치 곡선 · 비브라토
+              {t('tuningCurveHeader')}
             </span>
 
             <div className="grid grid-cols-2 gap-2">
@@ -429,7 +480,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               return (
                 <div className="bg-[#0B0D14] border border-slate-800 rounded p-2 space-y-2">
                   <label className="flex items-center justify-between text-[11px] text-slate-300 cursor-pointer">
-                    <span>비브라토 (VBR)</span>
+                    <span>{t('vbrLabel')}</span>
                     <input
                       type="checkbox"
                       checked={vbr.enabled}
@@ -445,7 +496,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   {vbr.enabled && (
                     <div className="grid grid-cols-3 gap-1.5">
                       <div>
-                        <span className="block text-[9px] text-slate-500">길이 %</span>
+                        <span className="block text-[9px] text-slate-500">{t('vbrLenPct')}</span>
                         <input
                           type="number"
                           min={10}
@@ -461,7 +512,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         />
                       </div>
                       <div>
-                        <span className="block text-[9px] text-slate-500">주기 ms</span>
+                        <span className="block text-[9px] text-slate-500">{t('vbrPeriodMs')}</span>
                         <input
                           type="number"
                           min={60}
@@ -477,7 +528,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         />
                       </div>
                       <div>
-                        <span className="block text-[9px] text-slate-500">깊이 cent</span>
+                        <span className="block text-[9px] text-slate-500">{t('vbrDepthCent')}</span>
                         <input
                           type="number"
                           min={5}
@@ -549,14 +600,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </div>
             </div>
             <div>
-              <span className="block text-[10px] text-slate-500 mb-0.5">Flags (선택)</span>
+              <span className="block text-[10px] text-slate-500 mb-0.5">{t('flagsOptLabel')}</span>
               <input
                 type="text"
                 value={primaryNote.flags || ''}
                 onChange={(e) =>
                   onUpdateNote(primaryNote.id, { flags: e.target.value, userModified: true })
                 }
-                placeholder="예: g-3Y0H0"
+                placeholder={t('flagsPlaceholder')}
                 className="w-full bg-[#0B0D14] border border-slate-800 rounded px-2 py-1 text-xs font-mono text-slate-200"
               />
             </div>
@@ -565,7 +616,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       ) : selectedNotes.length > 1 ? (
         <div className="p-4 space-y-3 border-b border-slate-800/80">
           <div className="text-xs font-semibold text-slate-200">
-            다중 음표 일괄 편집 ({selectedNotes.length}개)
+            {t('multiEditTitle')} ({selectedNotes.length})
           </div>
           <div className="flex flex-wrap gap-1.5">
             <button
@@ -577,7 +628,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               }}
               className="px-2.5 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 rounded"
             >
-              +1 반음
+              {t('semiPlus1')}
             </button>
             <button
               type="button"
@@ -588,7 +639,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               }}
               className="px-2.5 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 rounded"
             >
-              -1 반음
+              {t('semiMinus1')}
             </button>
             <button
               type="button"
@@ -602,34 +653,34 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               }}
               className="px-2.5 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 rounded"
             >
-              비브라토 토글
+              {t('toggleVbrBtn')}
             </button>
             <button
               type="button"
               onClick={onDuplicateSelectedNotes}
               className="px-2.5 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 rounded"
             >
-              선택 복제
+              {t('duplicateSelBtn')}
             </button>
             <button
               type="button"
               onClick={onDeleteSelectedNotes}
               className="px-2.5 py-1.5 text-xs bg-rose-950/70 hover:bg-rose-900/70 text-rose-200 border border-rose-800/50 rounded"
             >
-              선택 삭제
+              {t('deleteSelBtn')}
             </button>
           </div>
         </div>
       ) : (
         <div className="p-4 border-b border-slate-800/80 text-xs text-slate-400">
-          피아노 롤에서 음표를 클릭하거나 빈 공간을 드래그해 여러 음표를 선택하여 가사, 발음, 피치 곡선 및 비브라토를 편집하세요.
+          {t('inspectorEmptyHint')}
         </div>
       )}
 
       {selectedSection && (
         <div className="p-4 space-y-3 border-b border-slate-800/80">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-200">선택된 구간 정보</span>
+            <span className="text-xs font-semibold text-slate-200">{t('selectedSectionInfo')}</span>
             <span
               className="w-2.5 h-2.5 rounded-sm"
               style={{ backgroundColor: selectedSection.color }}
@@ -637,7 +688,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           </div>
           <div className="space-y-2">
             <div>
-              <span className="block text-[10px] text-slate-500 mb-0.5">구간 이름</span>
+              <span className="block text-[10px] text-slate-500 mb-0.5">
+                {t('sectionNameLabel')}
+              </span>
               <input
                 type="text"
                 value={selectedSection.name}
@@ -646,7 +699,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               />
             </div>
             <label className="flex items-center justify-between gap-2 text-xs text-slate-300 cursor-pointer pt-1">
-              <span>이 구간에 보컬 배치 허용</span>
+              <span>{t('allowSectionVocals')}</span>
               <input
                 type="checkbox"
                 checked={selectedSection.allowVocals}
@@ -666,22 +719,22 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       )}
 
       <div className="p-4 space-y-3">
-        <span className="block text-xs font-semibold text-slate-200">UST 출력 상태 요약</span>
+        <span className="block text-xs font-semibold text-slate-200">{t('ustSummaryTitle')}</span>
         <div className="space-y-2 text-xs">
           <div className="flex justify-between text-slate-400">
-            <span>총 음표 수</span>
+            <span>{t('totalNotesCount')}</span>
             <span className="font-mono tabular-nums text-slate-200">{allNotes.length}</span>
           </div>
           <div className="flex justify-between text-slate-400">
-            <span>프로젝트 BPM</span>
+            <span>{t('projectBpmLabel')}</span>
             <span className="font-mono tabular-nums text-slate-200">{bpm.toFixed(1)}</span>
           </div>
           <div className="flex justify-between text-slate-400">
-            <span>전체 길이</span>
+            <span>{t('totalDurationLabel')}</span>
             <span className="font-mono tabular-nums text-slate-200">{durationSec.toFixed(2)}s</span>
           </div>
           <div className="flex justify-between text-slate-400">
-            <span>가사 배정률</span>
+            <span>{t('lyricCoverageLabel')}</span>
             <span className="font-mono tabular-nums text-slate-200">{coveragePct}%</span>
           </div>
         </div>
@@ -694,20 +747,20 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           {errorCount > 0 ? (
             <span className="inline-flex items-center gap-1.5 text-rose-400 font-medium">
               <AlertTriangle className="w-3.5 h-3.5" />
-              오류 {errorCount}건 · 경고 {warnCount}건
+              {t('errorsWarningsText', { e: errorCount, w: warnCount })}
             </span>
           ) : warnCount > 0 ? (
             <span className="inline-flex items-center gap-1.5 text-amber-400 font-medium">
               <AlertTriangle className="w-3.5 h-3.5" />
-              경고 {warnCount}건 확인
+              {t('warningsCheckText', { w: warnCount })}
             </span>
           ) : (
             <span className="inline-flex items-center gap-1.5 text-emerald-400 font-medium">
               <CheckCircle2 className="w-3.5 h-3.5" />
-              UST 내보내기 준비 완료
+              {t('ustReadyText')}
             </span>
           )}
-          <span className="text-slate-400">검사</span>
+          <span className="text-slate-400">{t('inspectBtn')}</span>
         </button>
       </div>
     </aside>

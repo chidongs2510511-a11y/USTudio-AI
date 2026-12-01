@@ -79,9 +79,12 @@ export interface PronunciationDictEntry {
 
 export interface AnalysisSettings {
   vocalIsolation: boolean;
+  hasAccompaniment?: boolean;
+  separationStrength?: number; // 0.2..1.0
   sensitivity: number; // 0.1..1.0
   quantizeGrid: QuantizeGrid;
   minNoteDurationMs: number;
+  autoAddLyricNotes?: boolean;
   timeSignature: TimeSignature;
   manualBpm: number | null;
 }
@@ -90,6 +93,25 @@ export interface WaveformPeak {
   min: number;
   max: number;
   vocalEnergy: number;
+  instEnergy?: number;
+}
+
+export interface PitchContourPoint {
+  timeSec: number;
+  midi: number;
+  confidence: number;
+}
+
+export interface MelodyInsight {
+  detectedKey?: string;
+  pitchRange?: string;
+  avgMidi?: number;
+  placementSummary: string;
+  lyricSyncSummary?: string;
+  tuningSummary?: string;
+  addedLyricNotesCount?: number;
+  usedGemini: boolean;
+  suggestedLyrics?: string;
 }
 
 export interface AudioAnalysisResult {
@@ -105,7 +127,14 @@ export interface AudioAnalysisResult {
   notes: UstNote[];
   suggestedSections: MusicSection[];
   vocalSeparationApplied: boolean;
-  separationMethod: 'mid-side-bandpass' | 'formant-bandpass' | 'none';
+  separationMethod: 'stereo-mid-side-stft' | 'mid-side-bandpass' | 'formant-bandpass' | 'none';
+  vocalRatio?: number;
+  instrumentalRatio?: number;
+  pitchContour?: PitchContourPoint[];
+  melodyInsight?: MelodyInsight;
+  syllables?: LyricSyllableToken[];
+  alignmentWarnings?: AlignmentWarning[];
+  jointAnalyzed?: boolean;
 }
 
 export interface AlignmentWarning {

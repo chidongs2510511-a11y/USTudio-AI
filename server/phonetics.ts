@@ -546,40 +546,87 @@ export function applyCustomDict(
   };
 }
 
+export interface AiTuningHints {
+  vibratoNoteIds?: Set<string>;
+  scoopNoteIds?: Set<string>;
+  breathEndNoteIds?: Set<string>;
+}
+
 /**
- * Professional UTAU timing, Mode2 pitch transition, and vibrato tuning
- * Applies distinct consonant/vowel timing for fast vs. slow/legato passages
+ * Natural, human-like UTAU timing, multi-point S-curve Mode2 pitch transition,
+ * phrase dynamics (velocity/intensity), envelope shaping, and adaptive vibrato.
  */
 export function applyProfessionalNoteTuning(
   notes: UstNote[],
   aliasMode: AliasMode,
   tuningStyle: TuningStyle = 'pro',
-  preserveManualEdits = true
+  preserveManualEdits = true,
+  hints?: AiTuningHints
 ): UstNote[] {
   const sorted = [...notes].sort((a, b) => a.startSec - b.startSec);
+  if (sorted.length === 0) return [];
+
+  // Pre-assign phrase groups cleanly
+  const phraseIds: string[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const prev = i > 0 ? sorted[i - 1] : null;
+    if (prev && sorted[i].startSec - prev.endSec <= 0.32) {
+      phraseIds.push(phraseIds[i - 1]);
+    } else {
+      phraseIds.push(`phrase-${i + 1}`);
+    }
+  }
+
+  // Compute phrase boundaries & average MIDI for dynamic phrasing
+  const phraseBounds = new Map<string, { startIdx: number; endIdx: number; meanMidi: number }>();
+  for (let i = 0; i < sorted.length; i++) {
+    const pid = phraseIds[i];
+    const existing = phraseBounds.get(pid);
+    if (!existing) {
+      phraseBounds.set(pid, { startIdx: i, endIdx: i, meanMidi: sorted[i].midi });
+    } else {
+      const count = i - existing.startIdx + 1;
+      existing.endIdx = i;
+      existing.meanMidi = existing.meanMidi + (sorted[i].midi - existing.meanMidi) / count;
+    }
+  }
 
   return sorted.map((note, idx) => {
     const prev = idx > 0 ? sorted[idx - 1] : null;
-    const isConnectedPrev = Boolean(prev && note.startSec - prev.endSec <= 0.08);
-    const phraseId =
-      prev && note.startSec - prev.endSec <= 0.35
-        ? prev.phraseId || `phrase-${idx}`
-        : `phrase-${idx + 1}`;
+    const next = idx < sorted.length - 1 ? sorted[idx + 1] : null;
+    const phraseId = phraseIds[idx];
+    const bounds = phraseBounds.get(phraseId)!;
+
+    const prevGap = prev ? note.startSec - prev.endSec : 99;
+    const nextGap = next ? next.startSec - note.endSec : 99;
+    const isConnectedPrev = Boolean(prev && prevGap <= 0.085);
+    const isConnectedNext = Boolean(next && nextGap <= 0.085);
+    const isPhraseStart = idx === bounds.startIdx || prevGap > 0.25;
+    const isPhraseEnd =
+      idx === bounds.endIdx || nextGap > 0.25 || Boolean(hints?.breathEndNoteIds?.has(note.id));
 
     if (preserveManualEdits && note.userModified) {
       return { ...note, phraseId };
     }
 
     const durSec = note.endSec - note.startSec;
-    const isFast = durSec < 0.22;
-    const isLong = durSec >= 0.58;
-    const isSlur = note.lyric === '-' || note.alias === '-';
+    const durMs = durSec * 1000;
+    const isFast = durSec < 0.2;
+    const isMedium = durSec >= 0.2 && durSec < 0.44;
+    const isLong = durSec >= 0.44;
+    const isVeryLong = durSec >= 0.72;
+    const isSlur = note.lyric === '-' || note.alias === '-' || note.alias === '- -';
+    const hasScoopHint = Boolean(hints?.scoopNoteIds?.has(note.id));
+    const hasVibratoHint = Boolean(hints?.vibratoNoteIds?.has(note.id));
 
-    // Accurate mode: preserve original timing cleanly with minimal transition alteration
+    // Accurate mode: preserve original pitch & timing cleanly
     if (tuningStyle === 'accurate') {
       return {
         ...note,
         phraseId,
+        velocity: 100,
+        intensity: 100,
+        modulation: 0,
         preUtterance: 0,
         voiceOverlap: 0,
         envelope: '0,5,35,0,100,100,0',
@@ -590,80 +637,146 @@ export function applyProfessionalNoteTuning(
       };
     }
 
-    // Consonant/vowel PreUtterance & VoiceOverlap based on style and speed
+    // 1. Consonant/Vowel PreUtterance & VoiceOverlap for smooth singing connection
     const basePre =
       tuningStyle === 'detailed' || tuningStyle === 'pro'
         ? isSlur
-          ? 8
+          ? 7
           : isFast
-          ? 24
+          ? 22
           : aliasMode === 'VCV' || aliasMode === 'CVVC'
-          ? 48
-          : 36
+          ? 46
+          : 34
+        : isSlur
+        ? 8
         : isFast
-        ? 28
-        : 35;
+        ? 25
+        : 36;
 
     const voiceOverlap = isConnectedPrev
       ? isSlur
-        ? 38
+        ? 46
         : isFast
         ? tuningStyle === 'detailed'
-          ? 12
-          : 16
+          ? 14
+          : 18
         : aliasMode === 'VCV'
-        ? 42
-        : 28
+        ? 44
+        : 30
       : 0;
 
-    // Envelope shaping
-    const envelope =
-      tuningStyle === 'detailed' || tuningStyle === 'pro'
-        ? isFast
-          ? '0,3,22,0,100,100,0'
-          : isLong
-          ? '0,12,45,0,100,100,0'
-          : '0,6,35,0,100,100,0'
-        : '0,6,35,0,100,100,0';
+    // 2. Natural phrase-arch Dynamics (Velocity, Intensity, Modulation)
+    const phrasePos =
+      bounds.endIdx > bounds.startIdx
+        ? (idx - bounds.startIdx) / (bounds.endIdx - bounds.startIdx)
+        : 0.5;
+    const pitchLift = Math.max(-4, Math.min(8, Math.round((note.midi - bounds.meanMidi) * 1.4)));
+    const archGain = Math.round(Math.sin(phrasePos * Math.PI) * 8);
+    const endTaper = isPhraseEnd && isLong ? -8 : isPhraseEnd ? -4 : 0;
 
-    // Mode2 pitch bend smoothing
+    const velocity = isSlur
+      ? 85
+      : isFast
+      ? 108
+      : isPhraseStart
+      ? 96
+      : 100;
+
+    const intensity = Math.max(
+      82,
+      Math.min(118, (isSlur ? 95 : 98) + archGain + pitchLift + endTaper)
+    );
+    const modulation = tuningStyle === 'pro' ? 10 : tuningStyle === 'natural' ? 8 : 5;
+
+    // 3. Natural Envelope Shaping (attack/sustain/release fade)
+    let envelope = '0,8,35,0,100,100,0';
+    if (isSlur) {
+      envelope = '0,10,45,0,98,96,0';
+    } else if (isFast) {
+      envelope = '0,4,18,0,102,96,0';
+    } else if (isPhraseEnd && isLong) {
+      envelope = '0,12,48,0,100,88,0,18';
+    } else if (isPhraseStart) {
+      envelope = '0,12,40,0,100,98,0';
+    } else if (isConnectedPrev && isConnectedNext) {
+      envelope = '0,8,36,0,100,100,0';
+    }
+
+    // 4. Multi-point S-Curve Mode2 Pitch Bend (PBS / PBW / PBY)
     let pbs = '-25;0';
     let pbw = '50';
     let pby = '0';
+
     if (prev && isConnectedPrev && prev.midi !== note.midi) {
-      const semiDiff = (prev.midi - note.midi) * 10;
-      const clampedDiff = Math.max(-120, Math.min(120, semiDiff));
-      const glideMs =
+      const interval = note.midi - prev.midi;
+      const semiDiff = -interval * 10;
+      const clampedDiff = Math.max(-140, Math.min(140, semiDiff));
+      const maxGlide = Math.max(24, Math.min(145, durMs * 0.45));
+      const baseGlide =
         tuningStyle === 'natural'
           ? isFast
-            ? 30
-            : 65
+            ? 34
+            : 88
           : tuningStyle === 'detailed'
           ? isFast
-            ? 25
-            : 55
+            ? 28
+            : 72
           : isFast
-          ? 35
-          : 80;
-      pbs = `-${Math.round(glideMs / 2)};${clampedDiff}`;
-      pbw = `${glideMs}`;
-      pby = '0';
-    } else if (tuningStyle === 'pro' && !isConnectedPrev && !isFast) {
-      // Subtle expressive scoop (shakuri) at phrase start
-      pbs = '-30;-12';
-      pbw = '65';
-      pby = '0';
+          ? 38
+          : 96;
+      const glideMs = Math.round(Math.min(maxGlide, baseGlide + Math.min(30, Math.abs(interval) * 6)));
+      const w1 = Math.max(10, Math.round(glideMs * 0.34));
+      const w2 = Math.max(12, Math.round(glideMs * 0.42));
+      const w3 = Math.max(8, glideMs - w1 - w2);
+      const y1 = Math.round(clampedDiff * 0.68);
+      const y2 = Math.round(clampedDiff * 0.16);
+      const y3 =
+        tuningStyle === 'pro' && interval >= 3 && !isFast && durMs >= 280
+          ? -4
+          : 0;
+      pbs = `-${Math.round(glideMs * 0.48)};${clampedDiff}`;
+      pbw = y3 !== 0 ? `${w1},${w2},${w3},35` : `${w1},${w2},${w3}`;
+      pby = y3 !== 0 ? `${y1},${y2},${y3},0` : `${y1},${y2},0`;
+    } else if (
+      (isPhraseStart || hasScoopHint) &&
+      !isSlur &&
+      !isFast &&
+      (tuningStyle === 'pro' || tuningStyle === 'natural')
+    ) {
+      const scoop = tuningStyle === 'pro' ? (hasScoopHint ? -24 : -18) : -14;
+      const w1 = Math.min(44, Math.round(durMs * 0.18));
+      const w2 = Math.min(60, Math.round(durMs * 0.25));
+      pbs = `-${Math.round(w1 * 0.7)};${scoop}`;
+      pbw = `${w1},${w2}`;
+      pby = `${Math.round(scoop * 0.35)},0`;
+    } else if (isPhraseEnd && isLong && (tuningStyle === 'pro' || tuningStyle === 'natural')) {
+      const preMs = Math.max(20, Math.round(durMs * 0.78));
+      const tailMs = Math.max(30, Math.round(durMs * 0.18));
+      pbs = '0;0';
+      pbw = `${preMs},${tailMs}`;
+      pby = '0,-5';
     }
 
-    // Vibrato applied in 'pro' mode on sustained notes >= 580ms
-    const vbr =
-      tuningStyle === 'pro' && isLong && !isFast
-        ? '65,165,34,22,25,0,0,0'
-        : note.vbr || '';
+    // 5. Organic Vibrato scaled cleanly by note length, style, and detected vocal expression
+    let vbr = '';
+    if (tuningStyle === 'pro' || tuningStyle === 'natural') {
+      if (isVeryLong) {
+        vbr = tuningStyle === 'pro' ? '68,172,30,30,28,0,0,0' : '60,178,24,32,28,0,0,0';
+      } else if (isLong) {
+        vbr = tuningStyle === 'pro' ? '56,164,22,34,26,0,0,0' : '50,170,18,35,28,0,0,0';
+      } else if (hasVibratoHint && durSec >= 0.28) {
+        vbr = tuningStyle === 'pro' ? '54,160,20,34,28,0,0,0' : '48,168,16,36,28,0,0,0';
+      } else if (isMedium && durSec >= 0.38 && isPhraseEnd && tuningStyle === 'pro') {
+        vbr = '48,158,16,38,30,0,0,0';
+      }
+    }
 
     return {
       ...note,
       phraseId,
+      velocity,
+      intensity,
+      modulation,
       preUtterance: basePre,
       voiceOverlap,
       envelope,

@@ -18,7 +18,12 @@ import type {
 } from './types/ust';
 import { TopBar } from './components/TopBar';
 import { LeftSidebar } from './components/LeftSidebar';
-import { TimelineWaveform, type MonitorMode } from './components/TimelineWaveform';
+import {
+  TimelineWaveform,
+  type MonitorMode,
+  type NoteGuideTone,
+  type PlaybackCompareMode,
+} from './components/TimelineWaveform';
 import { PianoRoll } from './components/PianoRoll';
 import { RightInspector } from './components/RightInspector';
 import {
@@ -37,6 +42,43 @@ import {
   parseUstContent,
   validateUstProject,
 } from './utils/ustExporter';
+import { audioBufferToCompactWavFile } from './utils/audioPrep';
+import {
+  countVoicebankMatchedNotes,
+  getOrDecodeVoiceSample,
+  loadVoicebankFromZip,
+  predecodeVoicebankForNotes,
+  resolveOtoForNote,
+  type LoadedVoicebank,
+} from './utils/voicebank';
+
+async function parseApiJson<T>(res: Response, fallbackMsg: string): Promise<T & { error?: string }> {
+  const raw = await res.text();
+  let parsed: (T & { error?: string }) | null = null;
+  if (raw) {
+    try {
+      parsed = JSON.parse(raw) as T & { error?: string };
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!res.ok) {
+    if (parsed?.error) {
+      throw new Error(parsed.error);
+    }
+    if (res.status === 413) {
+      throw new Error('업로드된 음원 파일 용량이 너무 큽니다. 더 작은 파일이나 MP3 형식을 사용해 주세요.');
+    }
+    if (res.status === 502 || res.status === 504) {
+      throw new Error('서버 응답 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.');
+    }
+    throw new Error(`${fallbackMsg} (HTTP ${res.status})`);
+  }
+  if (!parsed) {
+    throw new Error(`${fallbackMsg}: 서버 응답 형식이 올바르지 않습니다.`);
+  }
+  return parsed;
+}
 
 interface HistorySnapshot {
   notes: UstNote[];
@@ -45,9 +87,12 @@ interface HistorySnapshot {
 
 const DEFAULT_SETTINGS: AnalysisSettings = {
   vocalIsolation: true,
+  hasAccompaniment: true,
+  separationStrength: 0.75,
   sensitivity: 0.65,
   quantizeGrid: '1/16',
-  minNoteDurationMs: 85,
+  minNoteDurationMs: 50,
+  autoAddLyricNotes: true,
   timeSignature: '4/4',
   manualBpm: null,
 };
@@ -95,6 +140,12 @@ export default function App() {
   const [loopSection, setLoopSection] = useState(false);
   const [metronomeEnabled, setMetronomeEnabled] = useState(false);
   const [monitorMode, setMonitorMode] = useState<MonitorMode>('mix');
+  const [playbackCompareMode, setPlaybackCompareMode] = useState<PlaybackCompareMode>('compare');
+  const [noteGuideTone, setNoteGuideTone] = useState<NoteGuideTone>('synth');
+  const [originalVolume, setOriginalVolume] = useState(0.75);
+  const [noteGuideVolume, setNoteGuideVolume] = useState(0.7);
+  const [voicebank, setVoicebank] = useState<LoadedVoicebank | null>(null);
+  const [isLoadingVoicebank, setIsLoadingVoicebank] = useState(false);
 
   // Async loading & modals & notifications
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -119,10 +170,15 @@ export default function App() {
   // Web Audio refs
   const audioCtxRef = useRef<AudioContext | null>(null);
   const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
+  const masterAudioGainRef = useRef<GainNode | null>(null);
+  const masterGuideGainRef = useRef<GainNode | null>(null);
+  const activeGuideNodesRef = useRef<Array<{ stop: (when?: number) => void; disconnect: () => void }>>([]);
+  const scheduledNoteIdsRef = useRef<Set<string>>(new Set());
   const playStartCtxTimeRef = useRef(0);
   const playStartOffsetRef = useRef(0);
   const rafRef = useRef<number | null>(null);
   const lastMetroBeatRef = useRef<number>(-1);
+  const lastConvertedSigRef = useRef<string>('');
 
   const showToast = useCallback((type: 'error' | 'info', text: string) => {
     setToast({ type, text });
@@ -221,7 +277,7 @@ export default function App() {
     setSections(next.sections);
   }, [historyFuture, notes, sections]);
 
-  // Web Audio playback engine (plays ONLY uploaded reference audio + optional metronome click)
+  // Web Audio playback engine (Reference Audio + Instrumental Note Guide comparison bus)
   const stopAudioEngine = useCallback(() => {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
@@ -236,8 +292,346 @@ export default function App() {
       }
       sourceNodeRef.current = null;
     }
+    for (const node of activeGuideNodesRef.current) {
+      try {
+        node.stop();
+      } catch {
+        // ignore
+      }
+      try {
+        node.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    activeGuideNodesRef.current = [];
+    scheduledNoteIdsRef.current.clear();
     setIsPlaying(false);
   }, []);
+
+  // Ensure live volume/compare mode updates without stopping playback
+  useEffect(() => {
+    const ctx = audioCtxRef.current;
+    if (!ctx) return;
+    const effectiveMode: PlaybackCompareMode =
+      !audioBuffer && notes.length > 0
+        ? 'notes'
+        : audioBuffer && notes.length === 0
+        ? 'original'
+        : playbackCompareMode;
+
+    if (masterAudioGainRef.current) {
+      const targetAudioGain =
+        effectiveMode === 'notes' ? 0 : Math.max(0, Math.min(1, originalVolume));
+      masterAudioGainRef.current.gain.setTargetAtTime(targetAudioGain, ctx.currentTime, 0.02);
+    }
+    if (masterGuideGainRef.current) {
+      const targetGuideGain =
+        effectiveMode === 'original' ? 0 : Math.max(0, Math.min(1, noteGuideVolume));
+      masterGuideGainRef.current.gain.setTargetAtTime(targetGuideGain, ctx.currentTime, 0.02);
+    }
+  }, [audioBuffer, notes.length, playbackCompareMode, originalVolume, noteGuideVolume]);
+
+  const scheduleGuideNote = useCallback(
+    (
+      ctx: AudioContext,
+      dest: AudioNode,
+      note: UstNote,
+      whenStart: number,
+      playDurSec: number,
+      elapsedIntoNoteSec: number,
+      tone: NoteGuideTone
+    ) => {
+      if (playDurSec <= 0.02) return;
+      const baseFreq = midiToFreq(note.midi);
+      const dynScale =
+        (Math.max(40, Math.min(160, note.intensity || 100)) / 100) *
+        (0.75 + 0.25 * (Math.max(40, Math.min(160, note.velocity || 100)) / 100));
+
+      if (tone === 'voicebank' && voicebank) {
+        const entry = resolveOtoForNote(voicebank, note);
+        const decoded = entry ? voicebank.decodedCache.get(entry.wavPath) : undefined;
+        if (entry && decoded) {
+          const buf = decoded.buffer;
+          const rate = Math.max(
+            0.35,
+            Math.min(2.8, Math.pow(2, (note.midi - decoded.baseMidi) / 12))
+          );
+          const offsetSec = Math.max(0, Math.min(buf.duration - 0.03, entry.offsetMs / 1000));
+          const usableEndSec = Math.min(
+            buf.duration,
+            entry.cutoffMs < 0
+              ? offsetSec + Math.abs(entry.cutoffMs) / 1000
+              : Math.max(offsetSec + 0.06, buf.duration - entry.cutoffMs / 1000)
+          );
+          const consonantEndSec = Math.min(
+            usableEndSec - 0.02,
+            offsetSec + Math.max(0.03, entry.consonantMs / 1000)
+          );
+          const preLeadSec =
+            elapsedIntoNoteSec < 0.02
+              ? Math.min(0.06, (note.preUtterance ?? entry.preutteranceMs) / 1000)
+              : 0;
+          const actualStart = Math.max(ctx.currentTime, whenStart - preLeadSec);
+          const totalDur = playDurSec + (whenStart - actualStart);
+
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          src.playbackRate.setValueAtTime(rate, actualStart);
+
+          const startPos =
+            elapsedIntoNoteSec > 0.02
+              ? Math.min(usableEndSec - 0.025, offsetSec + elapsedIntoNoteSec * rate)
+              : offsetSec;
+          const availNoLoop = Math.max(0.02, usableEndSec - startPos);
+          const sampleNeedDur = totalDur * rate;
+          if (sampleNeedDur > availNoLoop && usableEndSec - consonantEndSec >= 0.04) {
+            src.loop = true;
+            src.loopStart = consonantEndSec;
+            src.loopEnd = Math.max(consonantEndSec + 0.02, usableEndSec - 0.01);
+          }
+
+          if (elapsedIntoNoteSec < 0.02) {
+            const pbsParts = (note.pbs || '-25;0').split(';').map((v) => Number.parseFloat(v));
+            const pbsOffsetMs = Number.isFinite(pbsParts[0]) ? Math.max(0, pbsParts[0]) : 0;
+            const startTenths = Number.isFinite(pbsParts[1]) ? pbsParts[1] : 0;
+            const pbwList = (note.pbw || '')
+              .split(',')
+              .map((v) => Number.parseFloat(v))
+              .filter((v) => Number.isFinite(v) && v > 0);
+            const pbyList = (note.pby || '').split(',').map((v) => Number.parseFloat(v));
+
+            if (pbwList.length > 0) {
+              let cursorSec = whenStart + pbsOffsetMs / 1000;
+              src.detune.setValueAtTime(startTenths * 10, actualStart);
+              for (let k = 0; k < pbwList.length; k++) {
+                cursorSec += pbwList[k] / 1000;
+                if (cursorSec > actualStart + totalDur) break;
+                const pyTenths = Number.isFinite(pbyList[k]) ? pbyList[k] : 0;
+                src.detune.linearRampToValueAtTime(pyTenths * 10, cursorSec);
+              }
+            }
+          }
+
+          let vbLfo: OscillatorNode | null = null;
+          if (note.vbr && note.vbr.trim() && playDurSec >= 0.25) {
+            const vParts = note.vbr.split(',').map((v) => Number.parseFloat(v));
+            const lenPct = Number.isFinite(vParts[0]) ? Math.max(10, Math.min(100, vParts[0])) : 65;
+            const periodMs = Number.isFinite(vParts[1]) ? Math.max(60, vParts[1]) : 165;
+            const depthCents = Number.isFinite(vParts[2]) ? Math.max(5, vParts[2]) : 30;
+            const totalNoteDur = Math.max(playDurSec, note.endSec - note.startSec);
+            const vbrStartOffset = Math.max(
+              0,
+              totalNoteDur * (1 - lenPct / 100) - elapsedIntoNoteSec
+            );
+            const vbrStartTime = whenStart + vbrStartOffset;
+            const vbrEndTime = actualStart + totalDur;
+            if (vbrStartTime < vbrEndTime - 0.06) {
+              vbLfo = ctx.createOscillator();
+              const vbLfoGain = ctx.createGain();
+              vbLfo.frequency.setValueAtTime(1000 / periodMs, vbrStartTime);
+              vbLfoGain.gain.setValueAtTime(0, actualStart);
+              vbLfoGain.gain.setValueAtTime(0, vbrStartTime);
+              vbLfoGain.gain.linearRampToValueAtTime(
+                depthCents,
+                Math.min(vbrEndTime - 0.02, vbrStartTime + 0.09)
+              );
+              vbLfoGain.gain.linearRampToValueAtTime(0, vbrEndTime);
+              vbLfo.connect(vbLfoGain);
+              vbLfoGain.connect(src.detune);
+              vbLfo.start(vbrStartTime);
+              vbLfo.stop(vbrEndTime + 0.02);
+            }
+          }
+
+          const vbFilter = ctx.createBiquadFilter();
+          vbFilter.type = 'lowpass';
+          vbFilter.frequency.setValueAtTime(7500, actualStart);
+
+          const vbEnv = ctx.createGain();
+          const overlapFade = Math.min(
+            0.035,
+            Math.max(0.008, (note.voiceOverlap ?? entry.overlapMs) / 1000)
+          );
+          const releaseFade = Math.min(0.055, totalDur * 0.22);
+          const vbPeak = Math.min(1.35, 0.85 * dynScale);
+          vbEnv.gain.setValueAtTime(0.0001, actualStart);
+          vbEnv.gain.linearRampToValueAtTime(vbPeak, actualStart + overlapFade);
+          vbEnv.gain.setValueAtTime(
+            vbPeak,
+            Math.max(actualStart + overlapFade, actualStart + totalDur - releaseFade)
+          );
+          vbEnv.gain.linearRampToValueAtTime(0.0001, actualStart + totalDur + 0.015);
+
+          src.connect(vbFilter);
+          vbFilter.connect(vbEnv);
+          vbEnv.connect(dest);
+
+          src.start(actualStart, startPos);
+          src.stop(actualStart + totalDur + 0.025);
+          activeGuideNodesRef.current.push(src);
+          if (vbLfo) activeGuideNodesRef.current.push(vbLfo);
+          return;
+        }
+        if (entry && !decoded) {
+          void getOrDecodeVoiceSample(ctx, voicebank, entry);
+        }
+      }
+
+      const osc1 = ctx.createOscillator();
+      const osc2 = ctx.createOscillator();
+      const subGain = ctx.createGain();
+      const filter = ctx.createBiquadFilter();
+      const env = ctx.createGain();
+
+      if (tone === 'piano') {
+        osc1.type = 'triangle';
+        osc2.type = 'sine';
+        osc2.frequency.setValueAtTime(baseFreq * 2, whenStart);
+        subGain.gain.setValueAtTime(0.22, whenStart);
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(Math.min(4800, baseFreq * 5.2), whenStart);
+        filter.frequency.exponentialRampToValueAtTime(
+          Math.max(420, baseFreq * 2.1),
+          whenStart + Math.min(playDurSec, 0.85)
+        );
+      } else {
+        osc1.type = 'sawtooth';
+        osc2.type = 'triangle';
+        osc2.frequency.setValueAtTime(baseFreq, whenStart);
+        subGain.gain.setValueAtTime(0.45, whenStart);
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(Math.min(3400, Math.max(900, baseFreq * 3.6)), whenStart);
+        filter.Q.setValueAtTime(1.1, whenStart);
+      }
+
+      osc1.frequency.setValueAtTime(baseFreq, whenStart);
+
+      // Apply Mode2 pitch bend contour (PBS / PBW / PBY) when playing from start
+      if (elapsedIntoNoteSec < 0.02) {
+        const pbsParts = (note.pbs || '-25;0').split(';').map((v) => Number.parseFloat(v));
+        const offsetMs = Number.isFinite(pbsParts[0]) ? Math.max(0, pbsParts[0]) : 0;
+        const startTenths = Number.isFinite(pbsParts[1]) ? pbsParts[1] : 0;
+        const pbwList = (note.pbw || '')
+          .split(',')
+          .map((v) => Number.parseFloat(v))
+          .filter((v) => Number.isFinite(v) && v > 0);
+        const pbyList = (note.pby || '').split(',').map((v) => Number.parseFloat(v));
+
+        if (pbwList.length > 0) {
+          let cursorSec = whenStart + offsetMs / 1000;
+          const startFreq = baseFreq * Math.pow(2, startTenths / 120);
+          osc1.frequency.setValueAtTime(startFreq, whenStart);
+          if (tone !== 'piano') {
+            osc2.frequency.setValueAtTime(startFreq, whenStart);
+          } else {
+            osc2.frequency.setValueAtTime(startFreq * 2, whenStart);
+          }
+          for (let k = 0; k < pbwList.length; k++) {
+            cursorSec += pbwList[k] / 1000;
+            if (cursorSec > whenStart + playDurSec) break;
+            const pyTenths = Number.isFinite(pbyList[k]) ? pbyList[k] : 0;
+            const targetFreq = baseFreq * Math.pow(2, pyTenths / 120);
+            osc1.frequency.linearRampToValueAtTime(targetFreq, cursorSec);
+            osc2.frequency.linearRampToValueAtTime(
+              tone === 'piano' ? targetFreq * 2 : targetFreq,
+              cursorSec
+            );
+          }
+        }
+      }
+
+      // Apply organic Vibrato (VBR) on sustained notes
+      let lfoOsc: OscillatorNode | null = null;
+      let lfoGain: GainNode | null = null;
+      if (note.vbr && note.vbr.trim() && playDurSec >= 0.25) {
+        const vParts = note.vbr.split(',').map((v) => Number.parseFloat(v));
+        const lenPct = Number.isFinite(vParts[0]) ? Math.max(10, Math.min(100, vParts[0])) : 65;
+        const periodMs = Number.isFinite(vParts[1]) ? Math.max(60, vParts[1]) : 165;
+        const depthCents = Number.isFinite(vParts[2]) ? Math.max(5, vParts[2]) : 30;
+        const totalNoteDur = Math.max(playDurSec, note.endSec - note.startSec);
+        const vbrStartOffset = Math.max(0, totalNoteDur * (1 - lenPct / 100) - elapsedIntoNoteSec);
+        const vbrStartTime = whenStart + vbrStartOffset;
+        const vbrEndTime = whenStart + playDurSec;
+        if (vbrStartTime < vbrEndTime - 0.06) {
+          lfoOsc = ctx.createOscillator();
+          lfoGain = ctx.createGain();
+          lfoOsc.frequency.setValueAtTime(1000 / periodMs, vbrStartTime);
+          const ampHz = baseFreq * (Math.pow(2, depthCents / 1200) - 1);
+          lfoGain.gain.setValueAtTime(0, whenStart);
+          lfoGain.gain.setValueAtTime(0, vbrStartTime);
+          lfoGain.gain.linearRampToValueAtTime(
+            ampHz,
+            Math.min(vbrEndTime - 0.02, vbrStartTime + 0.09)
+          );
+          lfoGain.gain.linearRampToValueAtTime(0, vbrEndTime);
+          lfoOsc.connect(lfoGain);
+          lfoGain.connect(osc1.frequency);
+          lfoOsc.start(vbrStartTime);
+          lfoOsc.stop(vbrEndTime + 0.02);
+        }
+      }
+
+      // Envelope following exact short vs. long note length
+      const peakAmp = (tone === 'piano' ? 0.24 : 0.19) * dynScale;
+      const attack = tone === 'piano' ? 0.008 : Math.min(0.024, playDurSec * 0.15);
+      const release = Math.min(0.045, playDurSec * 0.22);
+      const releaseStart = Math.max(whenStart + attack, whenStart + playDurSec - release);
+
+      env.gain.setValueAtTime(0.0001, whenStart);
+      env.gain.linearRampToValueAtTime(peakAmp, whenStart + attack);
+      if (tone === 'piano') {
+        env.gain.exponentialRampToValueAtTime(
+          Math.max(0.015, peakAmp * 0.42),
+          releaseStart
+        );
+      } else {
+        env.gain.setValueAtTime(peakAmp * 0.88, releaseStart);
+      }
+      env.gain.linearRampToValueAtTime(0.0001, whenStart + playDurSec + 0.015);
+
+      osc1.connect(filter);
+      osc2.connect(subGain);
+      subGain.connect(filter);
+      filter.connect(env);
+      env.connect(dest);
+
+      osc1.start(whenStart);
+      osc2.start(whenStart);
+      const stopAt = whenStart + playDurSec + 0.03;
+      osc1.stop(stopAt);
+      osc2.stop(stopAt);
+
+      activeGuideNodesRef.current.push(osc1, osc2);
+      if (lfoOsc) activeGuideNodesRef.current.push(lfoOsc);
+    },
+    [voicebank]
+  );
+
+  const handlePreviewNote = useCallback(
+    async (note: UstNote) => {
+      if (isPlaying) return;
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioContext();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      if (noteGuideTone === 'voicebank' && voicebank) {
+        const entry = resolveOtoForNote(voicebank, note);
+        if (entry) {
+          await getOrDecodeVoiceSample(ctx, voicebank, entry);
+        }
+      }
+      const g = ctx.createGain();
+      g.gain.value = Math.max(0.25, noteGuideVolume);
+      g.connect(ctx.destination);
+      const previewDur = Math.max(0.12, Math.min(0.45, note.endSec - note.startSec));
+      scheduleGuideNote(ctx, g, note, ctx.currentTime, previewDur, 0, noteGuideTone);
+    },
+    [isPlaying, noteGuideTone, noteGuideVolume, scheduleGuideNote, voicebank]
+  );
 
   const triggerMetronomeClick = useCallback((isDownbeat: boolean) => {
     const ctx = audioCtxRef.current;
@@ -255,7 +649,7 @@ export default function App() {
 
   const startPlaybackFrom = useCallback(
     async (startSec: number) => {
-      if (!audioBuffer) return;
+      if (!audioBuffer && notes.length === 0) return;
       stopAudioEngine();
 
       if (!audioCtxRef.current) {
@@ -266,76 +660,165 @@ export default function App() {
         await ctx.resume();
       }
 
-      const source = ctx.createBufferSource();
-      source.buffer = audioBuffer;
-
-      if (monitorMode === 'mix') {
-        source.connect(ctx.destination);
-      } else if (monitorMode === 'vocal' && audioBuffer.numberOfChannels >= 2) {
-        const hp = ctx.createBiquadFilter();
-        hp.type = 'highpass';
-        hp.frequency.value = 120;
-        const lp = ctx.createBiquadFilter();
-        lp.type = 'lowpass';
-        lp.frequency.value = 3800;
-        const splitter = ctx.createChannelSplitter(2);
-        const merger = ctx.createGain();
-        merger.gain.value = 0.6;
-        source.connect(splitter);
-        splitter.connect(merger, 0);
-        splitter.connect(merger, 1);
-        merger.connect(hp);
-        hp.connect(lp);
-        lp.connect(ctx.destination);
-      } else if (monitorMode === 'inst' && audioBuffer.numberOfChannels >= 2) {
-        const splitter = ctx.createChannelSplitter(2);
-        const inv = ctx.createGain();
-        inv.gain.value = -1;
-        const sum = ctx.createGain();
-        sum.gain.value = 0.7;
-        source.connect(splitter);
-        splitter.connect(sum, 0);
-        splitter.connect(inv, 1);
-        inv.connect(sum);
-        sum.connect(ctx.destination);
-      } else {
-        const hp = ctx.createBiquadFilter();
-        hp.type = 'highpass';
-        hp.frequency.value = 120;
-        const lp = ctx.createBiquadFilter();
-        lp.type = 'lowpass';
-        lp.frequency.value = 3600;
-        source.connect(hp);
-        hp.connect(lp);
-        lp.connect(ctx.destination);
+      if (noteGuideTone === 'voicebank' && voicebank && notes.length > 0) {
+        await predecodeVoicebankForNotes(ctx, voicebank, notes);
       }
 
-      const clampedStart = Math.max(0, Math.min(audioBuffer.duration - 0.05, startSec));
+      const effectiveMode: PlaybackCompareMode =
+        !audioBuffer && notes.length > 0
+          ? 'notes'
+          : audioBuffer && notes.length === 0
+          ? 'original'
+          : playbackCompareMode;
+
+      // Setup master Reference Audio Gain & Note Guide Gain
+      const audioMaster = ctx.createGain();
+      audioMaster.gain.value =
+        effectiveMode === 'notes' ? 0 : Math.max(0, Math.min(1, originalVolume));
+      audioMaster.connect(ctx.destination);
+      masterAudioGainRef.current = audioMaster;
+
+      const guideMaster = ctx.createGain();
+      guideMaster.gain.value =
+        effectiveMode === 'original' ? 0 : Math.max(0, Math.min(1, noteGuideVolume));
+      guideMaster.connect(ctx.destination);
+      masterGuideGainRef.current = guideMaster;
+
+      const maxNotesEnd = notes.reduce((acc, n) => Math.max(acc, n.endSec), 0);
+      const totalPlayDuration = Math.max(audioBuffer?.duration || 0, maxNotesEnd, durationSec);
+      const clampedStart = Math.max(0, Math.min(Math.max(0.1, totalPlayDuration - 0.05), startSec));
+
+      if (audioBuffer && clampedStart < audioBuffer.duration - 0.03) {
+        const source = ctx.createBufferSource();
+        source.buffer = audioBuffer;
+
+        if (monitorMode === 'mix') {
+          source.connect(audioMaster);
+        } else if (monitorMode === 'vocal' && audioBuffer.numberOfChannels >= 2) {
+          const hp = ctx.createBiquadFilter();
+          hp.type = 'highpass';
+          hp.frequency.value = 115;
+          const lp = ctx.createBiquadFilter();
+          lp.type = 'lowpass';
+          lp.frequency.value = 4000;
+          const splitter = ctx.createChannelSplitter(2);
+          const centerMix = ctx.createGain();
+          centerMix.gain.value = 0.6;
+          source.connect(splitter);
+          splitter.connect(centerMix, 0);
+          splitter.connect(centerMix, 1);
+          centerMix.connect(hp);
+          hp.connect(lp);
+          lp.connect(audioMaster);
+        } else if (monitorMode === 'inst' && audioBuffer.numberOfChannels >= 2) {
+          const splitter = ctx.createChannelSplitter(2);
+          const inv = ctx.createGain();
+          inv.gain.value = -1;
+          const sideSum = ctx.createGain();
+          sideSum.gain.value = 0.85;
+          source.connect(splitter);
+          splitter.connect(sideSum, 0);
+          splitter.connect(inv, 1);
+          inv.connect(sideSum);
+          sideSum.connect(audioMaster);
+
+          const monoSum = ctx.createGain();
+          monoSum.gain.value = 0.5;
+          splitter.connect(monoSum, 0);
+          splitter.connect(monoSum, 1);
+
+          const bassLp = ctx.createBiquadFilter();
+          bassLp.type = 'lowpass';
+          bassLp.frequency.value = 120;
+          monoSum.connect(bassLp);
+          bassLp.connect(audioMaster);
+
+          const airHp = ctx.createBiquadFilter();
+          airHp.type = 'highpass';
+          airHp.frequency.value = 5200;
+          monoSum.connect(airHp);
+          airHp.connect(audioMaster);
+        } else if (monitorMode === 'inst') {
+          const bassLp = ctx.createBiquadFilter();
+          bassLp.type = 'lowpass';
+          bassLp.frequency.value = 220;
+          const airHp = ctx.createBiquadFilter();
+          airHp.type = 'highpass';
+          airHp.frequency.value = 3400;
+          source.connect(bassLp);
+          source.connect(airHp);
+          bassLp.connect(audioMaster);
+          airHp.connect(audioMaster);
+        } else {
+          const hp = ctx.createBiquadFilter();
+          hp.type = 'highpass';
+          hp.frequency.value = 115;
+          const lp = ctx.createBiquadFilter();
+          lp.type = 'lowpass';
+          lp.frequency.value = 3800;
+          source.connect(hp);
+          hp.connect(lp);
+          lp.connect(audioMaster);
+        }
+
+        source.start(0, clampedStart);
+        sourceNodeRef.current = source;
+      }
+
       playStartCtxTimeRef.current = ctx.currentTime;
       playStartOffsetRef.current = clampedStart;
       lastMetroBeatRef.current = Math.floor((clampedStart * bpm) / 60);
-
-      source.start(0, clampedStart);
-      sourceNodeRef.current = source;
+      scheduledNoteIdsRef.current.clear();
       setIsPlaying(true);
+
+      const sortedPlayNotes = [...notes].sort((a, b) => a.startSec - b.startSec);
+
+      // Immediately play any sustained note already crossing clampedStart
+      for (const n of sortedPlayNotes) {
+        if (n.startSec < clampedStart && n.endSec > clampedStart + 0.03) {
+          scheduledNoteIdsRef.current.add(n.id);
+          scheduleGuideNote(
+            ctx,
+            guideMaster,
+            n,
+            ctx.currentTime,
+            n.endSec - clampedStart,
+            clampedStart - n.startSec,
+            noteGuideTone
+          );
+        }
+      }
 
       const loopSecObj = loopSection
         ? sections.find((s) => s.id === selectedSectionId) || null
         : null;
 
       const tick = () => {
-        const current =
-          playStartOffsetRef.current + (ctx.currentTime - playStartCtxTimeRef.current);
+        const nowCtx = ctx.currentTime;
+        const current = playStartOffsetRef.current + (nowCtx - playStartCtxTimeRef.current);
 
         if (loopSecObj && current >= loopSecObj.endSec) {
           startPlaybackFrom(loopSecObj.startSec);
           return;
         }
 
-        if (current >= audioBuffer.duration) {
+        if (current >= totalPlayDuration) {
           setPlayheadSec(0);
           stopAudioEngine();
           return;
+        }
+
+        // Lookahead scheduler (140ms window) for exact note starts and durations
+        const lookaheadEnd = current + 0.14;
+        for (const n of sortedPlayNotes) {
+          if (scheduledNoteIdsRef.current.has(n.id)) continue;
+          if (n.startSec >= current - 0.02 && n.startSec <= lookaheadEnd) {
+            if (loopSecObj && n.startSec >= loopSecObj.endSec) continue;
+            scheduledNoteIdsRef.current.add(n.id);
+            const delaySec = Math.max(0, n.startSec - current);
+            const dur = Math.max(0.03, n.endSec - n.startSec);
+            scheduleGuideNote(ctx, guideMaster, n, nowCtx + delaySec, dur, 0, noteGuideTone);
+          }
         }
 
         if (metronomeEnabled) {
@@ -356,25 +839,33 @@ export default function App() {
     [
       audioBuffer,
       bpm,
+      durationSec,
       loopSection,
       metronomeEnabled,
       monitorMode,
+      noteGuideTone,
+      noteGuideVolume,
+      notes,
+      originalVolume,
+      playbackCompareMode,
+      scheduleGuideNote,
       sections,
       selectedSectionId,
       stopAudioEngine,
       timeSignature,
       triggerMetronomeClick,
+      voicebank,
     ]
   );
 
   const handleTogglePlay = useCallback(() => {
-    if (!audioBuffer) return;
+    if (!audioBuffer && notes.length === 0) return;
     if (isPlaying) {
       stopAudioEngine();
     } else {
       startPlaybackFrom(playheadSec);
     }
-  }, [audioBuffer, isPlaying, playheadSec, startPlaybackFrom, stopAudioEngine]);
+  }, [audioBuffer, isPlaying, notes.length, playheadSec, startPlaybackFrom, stopAudioEngine]);
 
   const handleStop = useCallback(() => {
     stopAudioEngine();
@@ -396,7 +887,7 @@ export default function App() {
       startPlaybackFrom(playheadSec);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [monitorMode, loopSection, metronomeEnabled]);
+  }, [monitorMode, loopSection, metronomeEnabled, noteGuideTone]);
 
   useEffect(() => {
     return () => stopAudioEngine();
@@ -427,13 +918,113 @@ export default function App() {
         'info',
         `${file.name} 로드 완료 (${decoded.duration.toFixed(1)}초). '음원 멜로디 분석 실행'을 클릭하세요.`
       );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      showToast('error', `오디오 디코딩 실패: ${msg}`);
+    } catch {
+      setAudioBuffer(null);
+      showToast(
+        'info',
+        `${file.name} 선택됨 (브라우저 미리듣기 디코딩은 제한되지만 서버 음원 분석을 실행할 수 있습니다).`
+      );
     }
   };
 
-  // Run Server DSP Audio Analysis (FFmpeg + YIN F0 + Spectral Flux BPM)
+  // Voicebank (.zip) Upload & Clear
+  const voicebankInfo = useMemo(() => {
+    if (!voicebank) return null;
+    return {
+      name: voicebank.name,
+      otoCount: voicebank.otoCount,
+      wavCount: voicebank.wavCount,
+      matchedCount: countVoicebankMatchedNotes(voicebank, notes),
+    };
+  }, [voicebank, notes]);
+
+  const handleUploadVoicebankZip = useCallback(
+    async (file: File) => {
+      setIsLoadingVoicebank(true);
+      try {
+        const loaded = await loadVoicebankFromZip(file);
+        setVoicebank(loaded);
+        let matched = countVoicebankMatchedNotes(loaded, notes);
+        if (notes.length > 0) {
+          if (!audioCtxRef.current) {
+            audioCtxRef.current = new AudioContext();
+          }
+          matched = await predecodeVoicebankForNotes(audioCtxRef.current, loaded, notes);
+        }
+        setNoteGuideTone('voicebank');
+        if (!audioBuffer && notes.length > 0) {
+          setPlaybackCompareMode('notes');
+        } else if (playbackCompareMode === 'original') {
+          setPlaybackCompareMode('compare');
+        }
+        showToast(
+          'info',
+          `보이스뱅크 '${loaded.name}' 로드 완료 (.wav ${loaded.wavCount}개, oto ${loaded.otoCount}개${
+            notes.length > 0 ? `, 현재 음표 매칭 ${matched}/${notes.length}개` : ''
+          })`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('error', `보이스뱅크 ZIP 로드 실패: ${msg}`);
+      } finally {
+        setIsLoadingVoicebank(false);
+      }
+    },
+    [audioBuffer, notes, playbackCompareMode, showToast]
+  );
+
+  const handleClearVoicebank = useCallback(() => {
+    setVoicebank(null);
+    setNoteGuideTone((prev) => (prev === 'voicebank' ? 'synth' : prev));
+    showToast('info', '업로드된 보이스뱅크를 해제했습니다.');
+  }, [showToast]);
+
+  const convertLyricsText = useCallback(
+    async (textToConvert: string, silent = false): Promise<LyricSyllableToken[] | null> => {
+      if (!textToConvert.trim()) {
+        if (!silent) showToast('error', '변환할 가사를 입력하세요.');
+        return null;
+      }
+      setIsConvertingLyrics(true);
+      setPhoneticNotice(null);
+      try {
+        const res = await fetch('/api/ai/lyrics-phonetics', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rawLyrics: textToConvert,
+            language,
+            aliasMode,
+            customDictionary,
+          }),
+        });
+        const data = await parseApiJson<{
+          tokens?: LyricSyllableToken[];
+          usedGemini?: boolean;
+          warning?: string;
+        }>(res, '가사 발음 변환 실패');
+        const nextTokens = data.tokens || [];
+        setSyllables(nextTokens);
+        lastConvertedSigRef.current = `${language}|${aliasMode}|${textToConvert.trim()}`;
+        if (data.warning) {
+          setPhoneticNotice(data.warning);
+        }
+        if (!silent) {
+          showToast('info', `가사 ${nextTokens.length}음절 및 발음 변환 완료`);
+        }
+        return nextTokens;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!silent) showToast('error', msg);
+        return null;
+      } finally {
+        setIsConvertingLyrics(false);
+      }
+    },
+    [aliasMode, customDictionary, language, showToast]
+  );
+
+  // Run Server DSP Audio Analysis (FFmpeg + YIN F0 + Spectral Flux BPM + Gemini Placement)
   const executeAudioAnalysis = async (preserveManualEdits: boolean) => {
     if (!audioFile) {
       showToast('error', '먼저 분석할 MP3 또는 WAV 음원 파일을 업로드하세요.');
@@ -442,9 +1033,23 @@ export default function App() {
 
     setIsAnalyzing(true);
     try {
+      let uploadFile: File = audioFile;
+      if (audioBuffer) {
+        const compactWav = audioBufferToCompactWavFile(audioBuffer, audioFile.name);
+        if (compactWav.size <= 25 * 1024 * 1024) {
+          uploadFile = compactWav;
+        }
+      }
+
       const form = new FormData();
-      form.append('audio', audioFile);
+      form.append('audio', uploadFile);
       form.append('settings', JSON.stringify(analysisSettings));
+      form.append('hasUserLyrics', rawLyrics.trim() ? 'true' : 'false');
+      form.append('rawLyrics', rawLyrics);
+      form.append('language', language);
+      form.append('aliasMode', aliasMode);
+      form.append('tuningStyle', tuningStyle);
+      form.append('customDictionary', JSON.stringify(customDictionary));
       if (hasUserEditedSections) {
         form.append('existingSections', JSON.stringify(sections));
       }
@@ -454,16 +1059,18 @@ export default function App() {
         body: form,
       });
 
-      const data = (await res.json()) as AudioAnalysisResult & { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || '서버 오디오 분석 오류');
-      }
+      const data = await parseApiJson<AudioAnalysisResult>(res, '서버 오디오 분석 오류');
 
       commitHistorySnapshot();
       setAnalysisResult(data);
       setDurationSec(data.durationSec);
       setBpm(data.detectedBpm);
       setTimeSignature(data.timeSignature);
+
+      const nextSections =
+        !hasUserEditedSections && data.suggestedSections.length > 0
+          ? data.suggestedSections
+          : sections;
 
       if (!hasUserEditedSections && data.suggestedSections.length > 0) {
         setSections(data.suggestedSections);
@@ -472,30 +1079,111 @@ export default function App() {
         );
       }
 
-      if (preserveManualEdits) {
-        const protectedNotes = notes.filter((n) => n.userModified);
-        const nonOverlappingFresh = data.notes.filter(
-          (fn) =>
-            !protectedNotes.some(
-              (pn) => fn.startSec < pn.endSec - 0.01 && fn.endSec > pn.startSec + 0.01
-            )
-        );
-        const merged = [...protectedNotes, ...nonOverlappingFresh].sort(
-          (a, b) => a.startSec - b.startSec
-        );
-        setNotes(merged);
+      let lyricSource = rawLyrics.trim();
+      let autoTranscribed = false;
+      if (!lyricSource && data.melodyInsight?.suggestedLyrics) {
+        lyricSource = data.melodyInsight.suggestedLyrics;
+        setRawLyrics(lyricSource);
+        autoTranscribed = true;
+      }
+
+      if (data.syllables && data.syllables.length > 0) {
+        setSyllables(data.syllables);
+        lastConvertedSigRef.current = `${language}|${aliasMode}|${lyricSource}`;
+      }
+
+      let finalNotes: UstNote[];
+      let protectedCount = 0;
+      let alignedTokensCount = data.syllables?.length || 0;
+
+      if (!preserveManualEdits && data.jointAnalyzed) {
+        finalNotes = data.notes;
+        setAlignmentWarnings(data.alignmentWarnings || []);
+      } else {
+        if (preserveManualEdits) {
+          const protectedNotes = notes.filter((n) => n.userModified);
+          protectedCount = protectedNotes.length;
+          const nonOverlappingFresh = data.notes.filter(
+            (fn) =>
+              !protectedNotes.some(
+                (pn) => fn.startSec < pn.endSec - 0.01 && fn.endSec > pn.startSec + 0.01
+              )
+          );
+          finalNotes = [...protectedNotes, ...nonOverlappingFresh].sort(
+            (a, b) => a.startSec - b.startSec
+          );
+        } else {
+          finalNotes = data.notes;
+        }
+
+        if (finalNotes.length > 0 && (lyricSource || (data.syllables && data.syllables.length > 0) || syllables.length > 0)) {
+          const sig = `${language}|${aliasMode}|${lyricSource}`;
+          let activeTokens =
+            data.syllables && data.syllables.length > 0 ? data.syllables : syllables;
+          if (lyricSource && (activeTokens.length === 0 || lastConvertedSigRef.current !== sig)) {
+            const converted = await convertLyricsText(lyricSource, true);
+            if (converted) activeTokens = converted;
+          }
+          if (activeTokens.length > 0) {
+            try {
+              const alignRes = await fetch('/api/ai/align-notes', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  notes: finalNotes,
+                  sections: nextSections,
+                  syllables: activeTokens,
+                  language,
+                  aliasMode,
+                  tuningStyle,
+                  preserveManualEdits,
+                  bpm: data.detectedBpm,
+                  pitchContour: data.pitchContour,
+                }),
+              });
+              const alignData = await parseApiJson<{
+                notes?: UstNote[];
+                warnings?: AlignmentWarning[];
+              }>(alignRes, '음표 가사 자동 배치 오류');
+              if (alignData.notes && alignData.notes.length > 0) {
+                finalNotes = alignData.notes;
+                setAlignmentWarnings(alignData.warnings || []);
+                alignedTokensCount = activeTokens.length;
+              }
+            } catch {
+              // Keep joint DSP/Gemini notes if fallback alignment fails
+            }
+          }
+        }
+      }
+
+      setNotes(finalNotes);
+      setSelectedNoteIds([]);
+
+      if (finalNotes.length === 0) {
         showToast(
           'info',
-          `음원 분석 완료: 수동 수정 음표 ${protectedNotes.length}개 보호 후 총 ${merged.length}개 음표 반영`
+          `분석 완료 (${data.detectedBpm.toFixed(1)} BPM) — 보컬 음표가 감지되지 않았습니다. 감지 민감도를 높이거나 구간 보컬 허용을 확인하세요.`
+        );
+      } else if (preserveManualEdits) {
+        showToast(
+          'info',
+          `음원·가사·조교 통합 분석 완료: 수동 수정 음표 ${protectedCount}개 보호 후 총 ${finalNotes.length}개 음표 반영${
+            alignedTokensCount > 0 ? ' (1글자씩 자동 배치·조교 적용)' : ' (자동 조교 적용)'
+          }`
         );
       } else {
-        setNotes(data.notes);
         showToast(
           'info',
-          `음원 분석 완료: ${data.detectedBpm.toFixed(1)} BPM, ${data.notes.length}개 음표 추출됨`
+          `음원·가사·조교 통합 분석 완료: ${data.detectedBpm.toFixed(1)} BPM · ${finalNotes.length}개 음표 배치${
+            alignedTokensCount > 0
+              ? autoTranscribed
+                ? ` · 추출 가사 ${alignedTokensCount}음절 1글자씩 조교 완료`
+                : ` · 가사 ${alignedTokensCount}음절 1글자씩 조교 완료`
+              : ' · 자동 조교 적용'
+          }`
         );
       }
-      setSelectedNoteIds([]);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       showToast('error', msg);
@@ -519,54 +1207,15 @@ export default function App() {
 
   // Convert Lyrics to Syllables & Multilingual Phonetics
   const handleConvertLyrics = async (): Promise<LyricSyllableToken[] | null> => {
-    if (!rawLyrics.trim()) {
-      showToast('error', '변환할 가사를 입력하세요.');
-      return null;
-    }
-
-    setIsConvertingLyrics(true);
-    setPhoneticNotice(null);
-    try {
-      const res = await fetch('/api/ai/lyrics-phonetics', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          rawLyrics,
-          language,
-          aliasMode,
-          customDictionary,
-        }),
-      });
-      const data = (await res.json()) as {
-        tokens?: LyricSyllableToken[];
-        usedGemini?: boolean;
-        warning?: string;
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || '가사 발음 변환 실패');
-      }
-      const nextTokens = data.tokens || [];
-      setSyllables(nextTokens);
-      if (data.warning) {
-        setPhoneticNotice(data.warning);
-      }
-      showToast('info', `가사 ${nextTokens.length}음절 및 발음 변환 완료`);
-      return nextTokens;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      showToast('error', msg);
-      return null;
-    } finally {
-      setIsConvertingLyrics(false);
-    }
+    return convertLyricsText(rawLyrics, false);
   };
 
-  // Section-Aware AI Note + Lyric Alignment
+  // Section-Aware AI Note + Lyric Alignment (1 character/syllable per note)
   const executeAlignLyrics = async (preserveManualEdits: boolean) => {
     let activeTokens = syllables;
-    if (activeTokens.length === 0 && rawLyrics.trim()) {
-      const converted = await handleConvertLyrics();
+    const currentSig = `${language}|${aliasMode}|${rawLyrics.trim()}`;
+    if (rawLyrics.trim() && (activeTokens.length === 0 || lastConvertedSigRef.current !== currentSig)) {
+      const converted = await convertLyricsText(rawLyrics, false);
       if (converted) activeTokens = converted;
     }
 
@@ -588,18 +1237,17 @@ export default function App() {
           aliasMode,
           tuningStyle,
           preserveManualEdits,
+          bpm,
+          pitchContour: analysisResult?.pitchContour,
+          autoAddLyricNotes: analysisSettings.autoAddLyricNotes ?? true,
         }),
       });
 
-      const data = (await res.json()) as {
+      const data = await parseApiJson<{
         notes?: UstNote[];
         warnings?: AlignmentWarning[];
         usedGemini?: boolean;
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || '음표 배치 실패');
-      }
+      }>(res, '음표 배치 실패');
 
       commitHistorySnapshot();
       setNotes(data.notes || []);
@@ -607,8 +1255,8 @@ export default function App() {
       showToast(
         'info',
         preserveManualEdits
-          ? '수동 편집 음표를 보호하며 전문 조교 배치를 완료했습니다.'
-          : '구간 구조 및 가사 음절에 맞춰 전체 음표 조교를 재적용했습니다.'
+          ? '수동 편집 음표를 보호하며 가사를 1글자씩 노트에 배치했습니다.'
+          : '구간 구조에 맞춰 전체 음표에 가사를 1글자씩 재적용했습니다.'
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -655,16 +1303,12 @@ export default function App() {
         }),
       });
 
-      const data = (await res.json()) as {
+      const data = await parseApiJson<{
         issues?: TuningAuditIssue[];
         correctedNotes?: UstNote[];
         proposedDiffs?: ProposedNoteEdit[];
         reviewSummary?: string;
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || 'AI 자체 조교 검수 실패');
-      }
+      }>(res, 'AI 자체 조교 검수 실패');
 
       setSelfReviewData({
         isOpen: true,
@@ -1020,6 +1664,64 @@ export default function App() {
     setNotes(cloned);
   };
 
+  const handleDistributeNoteChars = async (noteId: string, customText?: string) => {
+    const sorted = [...notes].sort((a, b) => a.startSec - b.startSec);
+    const startIdx = sorted.findIndex((n) => n.id === noteId);
+    if (startIdx < 0) return;
+
+    const sourceText = (customText ?? sorted[startIdx].lyric).trim();
+    const compactChars = Array.from(sourceText.replace(/\s+/g, ''));
+    if (compactChars.length <= 1) return;
+
+    let tokens: Array<{ text: string; pronunciation: string; alias: string }> = [];
+    try {
+      const res = await fetch('/api/ai/lyrics-phonetics', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rawLyrics: sourceText,
+          language,
+          aliasMode,
+          customDictionary,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { tokens?: LyricSyllableToken[] };
+        if (data.tokens && data.tokens.length > 0) {
+          tokens = data.tokens.map((t) => ({
+            text: t.text,
+            pronunciation: t.pronunciation,
+            alias: t.alias,
+          }));
+        }
+      }
+    } catch {
+      // Fallback below
+    }
+
+    if (tokens.length === 0) {
+      tokens = compactChars.map((ch, idx) => ({
+        text: ch,
+        pronunciation: ch,
+        alias: aliasMode === 'VCV' && idx === 0 ? `- ${ch}` : ch,
+      }));
+    }
+
+    commitHistorySnapshot();
+    const updated = sorted.map((n) => ({ ...n }));
+    let applied = 0;
+    for (let k = 0; k < tokens.length && startIdx + k < updated.length; k++) {
+      updated[startIdx + k].lyric = tokens[k].text;
+      updated[startIdx + k].pronunciation = tokens[k].pronunciation;
+      updated[startIdx + k].alias = tokens[k].alias;
+      updated[startIdx + k].phonemeError = undefined;
+      updated[startIdx + k].userModified = true;
+      applied++;
+    }
+    setNotes(updated);
+    showToast('info', `${applied}개 음표에 가사를 한 글자씩 분배했습니다.`);
+  };
+
   const handleSelectPhrase = () => {
     if (selectedNoteIds.length === 0) return;
     const sorted = [...notes].sort((a, b) => a.startSec - b.startSec);
@@ -1341,6 +2043,10 @@ export default function App() {
           onSplitSyllable={handleSplitSyllable}
           onMergeSyllableWithNext={handleMergeSyllableWithNext}
           onOpenDictionary={() => setIsDictionaryOpen(true)}
+          voicebankInfo={voicebankInfo}
+          isLoadingVoicebank={isLoadingVoicebank}
+          onUploadVoicebankZip={(f) => void handleUploadVoicebankZip(f)}
+          onClearVoicebank={handleClearVoicebank}
         />
 
         {/* Center: Upper Timeline + Lower Piano Roll */}
@@ -1357,9 +2063,16 @@ export default function App() {
             playheadSec={playheadSec}
             isPlaying={isPlaying}
             hasAudio={Boolean(audioBuffer)}
+            hasNotes={notes.length > 0}
             loopSection={loopSection}
             metronomeEnabled={metronomeEnabled}
             monitorMode={monitorMode}
+            playbackCompareMode={playbackCompareMode}
+            noteGuideTone={noteGuideTone}
+            voicebankName={voicebank?.name || null}
+            isLoadingVoicebank={isLoadingVoicebank}
+            originalVolume={originalVolume}
+            noteGuideVolume={noteGuideVolume}
             pxPerSec={pxPerSec}
             scrollLeft={scrollLeft}
             snapEnabled={snapEnabled}
@@ -1371,6 +2084,11 @@ export default function App() {
             onToggleLoopSection={() => setLoopSection((v) => !v)}
             onToggleMetronome={() => setMetronomeEnabled((v) => !v)}
             onMonitorModeChange={setMonitorMode}
+            onPlaybackCompareModeChange={setPlaybackCompareMode}
+            onNoteGuideToneChange={setNoteGuideTone}
+            onUploadVoicebankZip={(f) => void handleUploadVoicebankZip(f)}
+            onOriginalVolumeChange={setOriginalVolume}
+            onNoteGuideVolumeChange={setNoteGuideVolume}
             onToggleSnap={() => setSnapEnabled((v) => !v)}
             onSelectSection={setSelectedSectionId}
             onUpdateSection={handleUpdateSection}
@@ -1384,6 +2102,7 @@ export default function App() {
 
           <PianoRoll
             notes={notes}
+            pitchContour={analysisResult?.pitchContour}
             sections={sections}
             selectedNoteIds={selectedNoteIds}
             bpm={bpm}
@@ -1412,6 +2131,8 @@ export default function App() {
             onMergeSelectedWithNext={() => {
               if (selectedNoteIds.length === 1) handleMergeWithNextNote(selectedNoteIds[0]);
             }}
+            onDistributeNoteLyric={(id, text) => void handleDistributeNoteChars(id, text)}
+            onPreviewNote={(n) => void handlePreviewNote(n)}
           />
         </main>
 
@@ -1430,6 +2151,7 @@ export default function App() {
           onSplitNote={handleSplitNote}
           onMergeWithNextNote={handleMergeWithNextNote}
           onShiftLyrics={handleShiftLyrics}
+          onDistributeNoteChars={(id) => void handleDistributeNoteChars(id)}
           onSelectPhrase={handleSelectPhrase}
           onUpdateSection={handleUpdateSection}
           onOpenExport={() => setIsExportOpen(true)}
@@ -1472,7 +2194,9 @@ export default function App() {
         isOpen={Boolean(overwriteConfirm)}
         protectedCount={overwriteConfirm?.protectedCount || 0}
         actionLabel={
-          overwriteConfirm?.action === 'analyze' ? '음원 멜로디 재분석' : 'AI 자동 조교 실행'
+          overwriteConfirm?.action === 'analyze'
+            ? '음원·가사·조교 통합 분석'
+            : '가사·조교 재적용'
         }
         onPreserveAndRun={() => {
           const action = overwriteConfirm?.action;

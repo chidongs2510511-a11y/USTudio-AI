@@ -26,8 +26,11 @@ import {
   formatBarBeat,
   formatTimecode,
 } from '../utils/musicTheory';
+import { useI18n } from '../i18n';
 
 export type MonitorMode = 'mix' | 'vocal' | 'inst';
+export type PlaybackCompareMode = 'original' | 'compare' | 'notes';
+export type NoteGuideTone = 'piano' | 'synth' | 'voicebank';
 
 interface TimelineWaveformProps {
   durationSec: number;
@@ -41,9 +44,16 @@ interface TimelineWaveformProps {
   playheadSec: number;
   isPlaying: boolean;
   hasAudio: boolean;
+  hasNotes: boolean;
   loopSection: boolean;
   metronomeEnabled: boolean;
   monitorMode: MonitorMode;
+  playbackCompareMode: PlaybackCompareMode;
+  noteGuideTone: NoteGuideTone;
+  voicebankName: string | null;
+  isLoadingVoicebank: boolean;
+  originalVolume: number;
+  noteGuideVolume: number;
   pxPerSec: number;
   scrollLeft: number;
   snapEnabled: boolean;
@@ -55,6 +65,11 @@ interface TimelineWaveformProps {
   onToggleLoopSection: () => void;
   onToggleMetronome: () => void;
   onMonitorModeChange: (mode: MonitorMode) => void;
+  onPlaybackCompareModeChange: (mode: PlaybackCompareMode) => void;
+  onNoteGuideToneChange: (tone: NoteGuideTone) => void;
+  onUploadVoicebankZip: (file: File) => void;
+  onOriginalVolumeChange: (val: number) => void;
+  onNoteGuideVolumeChange: (val: number) => void;
   onToggleSnap: () => void;
   onSelectSection: (sectionId: string) => void;
   onUpdateSection: (sectionId: string, patch: Partial<MusicSection>) => void;
@@ -77,9 +92,16 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
   playheadSec,
   isPlaying,
   hasAudio,
+  hasNotes,
   loopSection,
   metronomeEnabled,
   monitorMode,
+  playbackCompareMode,
+  noteGuideTone,
+  voicebankName,
+  isLoadingVoicebank,
+  originalVolume,
+  noteGuideVolume,
   pxPerSec,
   scrollLeft,
   snapEnabled,
@@ -91,6 +113,11 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
   onToggleLoopSection,
   onToggleMetronome,
   onMonitorModeChange,
+  onPlaybackCompareModeChange,
+  onNoteGuideToneChange,
+  onUploadVoicebankZip,
+  onOriginalVolumeChange,
+  onNoteGuideVolumeChange,
   onToggleSnap,
   onSelectSection,
   onUpdateSection,
@@ -101,8 +128,11 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
   onDeleteSection,
   onResetSections,
 }) => {
+  const { t, uiLang } = useI18n();
+  const canPlay = hasAudio || hasNotes;
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const waveformCanvasRef = useRef<HTMLCanvasElement>(null);
+  const vbZipInputRef = useRef<HTMLInputElement>(null);
   const [draggingBoundary, setDraggingBoundary] = useState<{
     leftId: string;
     rightId: string | null;
@@ -162,7 +192,7 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
       ctx.stroke();
     }
 
-    // Waveform peaks
+    // Waveform peaks (Mix / Instrumental / Separated Vocal)
     if (waveform.length > 0 && durationSec > 0) {
       const stepPx = (durationSec * pxPerSec) / waveform.length;
       const midY = height / 2;
@@ -171,24 +201,56 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
         const pk = waveform[i];
         const x = i * stepPx;
         const w = Math.max(1, stepPx - 0.3);
-        const topY = midY - Math.max(0.02, Math.abs(pk.max)) * (midY - 4);
-        const botY = midY + Math.max(0.02, Math.abs(pk.min)) * (midY - 4);
 
-        // Mix waveform
-        ctx.fillStyle = 'rgba(59, 130, 246, 0.45)';
-        ctx.fillRect(x, topY, w, Math.max(1, botY - topY));
+        if (monitorMode === 'mix') {
+          const topY = midY - Math.max(0.02, Math.abs(pk.max)) * (midY - 4);
+          const botY = midY + Math.max(0.02, Math.abs(pk.min)) * (midY - 4);
+          ctx.fillStyle = 'rgba(59, 130, 246, 0.32)';
+          ctx.fillRect(x, topY, w, Math.max(1, botY - topY));
 
-        // Vocal band contour overlay
-        if (pk.vocalEnergy > 0.04) {
-          const vh = pk.vocalEnergy * (midY - 6);
-          ctx.fillStyle = 'rgba(139, 92, 246, 0.72)';
-          ctx.fillRect(x, midY - vh, w, vh * 2);
+          if (typeof pk.instEnergy === 'number' && pk.instEnergy > 0.03) {
+            const ih = pk.instEnergy * (midY - 5);
+            ctx.fillStyle = 'rgba(56, 189, 248, 0.38)';
+            ctx.fillRect(x, midY - ih, w, ih * 2);
+          }
+
+          if (pk.vocalEnergy > 0.03) {
+            const vh = pk.vocalEnergy * (midY - 6);
+            ctx.fillStyle = 'rgba(139, 92, 246, 0.78)';
+            ctx.fillRect(x, midY - vh, w, vh * 2);
+          }
+        } else if (monitorMode === 'vocal') {
+          const topY = midY - Math.max(0.02, Math.abs(pk.max)) * (midY - 4);
+          const botY = midY + Math.max(0.02, Math.abs(pk.min)) * (midY - 4);
+          ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
+          ctx.fillRect(x, topY, w, Math.max(1, botY - topY));
+
+          if (pk.vocalEnergy > 0.02) {
+            const vh = pk.vocalEnergy * (midY - 4);
+            ctx.fillStyle = 'rgba(167, 139, 250, 0.9)';
+            ctx.fillRect(x, midY - vh, w, vh * 2);
+          }
+        } else {
+          const instVal =
+            typeof pk.instEnergy === 'number'
+              ? pk.instEnergy
+              : Math.max(0, Math.max(Math.abs(pk.max), Math.abs(pk.min)) - pk.vocalEnergy * 0.6);
+          if (pk.vocalEnergy > 0.02) {
+            const vh = pk.vocalEnergy * (midY - 6);
+            ctx.fillStyle = 'rgba(139, 92, 246, 0.18)';
+            ctx.fillRect(x, midY - vh, w, vh * 2);
+          }
+          if (instVal > 0.02) {
+            const ih = instVal * (midY - 4);
+            ctx.fillStyle = 'rgba(56, 189, 248, 0.85)';
+            ctx.fillRect(x, midY - ih, w, ih * 2);
+          }
         }
       }
     } else {
       ctx.fillStyle = 'rgba(148, 163, 184, 0.35)';
       ctx.font = '12px "Plus Jakarta Sans", sans-serif';
-      ctx.fillText('왼쪽 패널에서 음원(MP3, WAV)을 업로드하면 파형과 구간 타임라인이 표시됩니다.', 20, 36);
+      ctx.fillText(t('waveformEmptyHint'), 20, 36);
     }
 
     // Playhead
@@ -199,7 +261,7 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
     ctx.moveTo(px, 0);
     ctx.lineTo(px, height);
     ctx.stroke();
-  }, [totalWidth, durationSec, pxPerSec, waveform, bars, playheadSec]);
+  }, [totalWidth, durationSec, pxPerSec, waveform, bars, playheadSec, monitorMode, t, uiLang]);
 
   // Global mouse move/up for section boundary dragging
   useEffect(() => {
@@ -228,78 +290,217 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
   return (
     <div className="bg-[#101420] border-b border-slate-800/80 flex flex-col shrink-0 select-none">
       {/* Transport Bar */}
-      <div className="px-3 py-2 border-b border-slate-800/80 flex items-center justify-between gap-3 flex-wrap">
-        <div className="flex items-center gap-2">
+      <div className="px-3 py-2 border-b border-slate-800/80 flex items-center justify-between gap-2.5 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
             onClick={onTogglePlay}
-            disabled={!hasAudio}
-            className="inline-flex items-center justify-center w-8 h-8 rounded-md bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white transition-colors"
-            title="재생 / 일시정지 (Space)"
+            disabled={!canPlay}
+            className="inline-flex items-center justify-center w-8 h-8 rounded-md bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white transition-colors shrink-0"
+            title={t('playPauseTitle')}
           >
             {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
           </button>
           <button
             type="button"
             onClick={onStop}
-            disabled={!hasAudio}
-            className="inline-flex items-center justify-center w-8 h-8 rounded-md bg-[#191E2E] hover:bg-slate-800 border border-slate-700/70 disabled:opacity-40 text-slate-200 transition-colors"
-            title="정지 및 처음으로"
+            disabled={!canPlay}
+            className="inline-flex items-center justify-center w-8 h-8 rounded-md bg-[#191E2E] hover:bg-slate-800 border border-slate-700/70 disabled:opacity-40 text-slate-200 transition-colors shrink-0"
+            title={t('stopTitle')}
           >
             <Square className="w-3.5 h-3.5" />
           </button>
 
+          {/* Original vs Note Melody Comparison Switcher */}
+          {(() => {
+            const activeCompareMode: PlaybackCompareMode =
+              !hasAudio && hasNotes
+                ? 'notes'
+                : hasAudio && !hasNotes
+                ? 'original'
+                : playbackCompareMode;
+            return (
+              <>
+                <div
+                  className="flex items-center bg-[#0B0D14] border border-slate-800 rounded-md p-0.5"
+                  title={t('compareGroupTitle')}
+                >
+                  {(
+                    [
+                      { id: 'original', label: t('compareOriginal'), disabled: !hasAudio },
+                      { id: 'compare', label: t('compareBoth'), disabled: !hasAudio || !hasNotes },
+                      { id: 'notes', label: t('compareNotes'), disabled: !hasNotes },
+                    ] as Array<{ id: PlaybackCompareMode; label: string; disabled: boolean }>
+                  ).map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      disabled={mode.disabled}
+                      onClick={() => onPlaybackCompareModeChange(mode.id)}
+                      className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-35 ${
+                        activeCompareMode === mode.id
+                          ? mode.id === 'compare'
+                            ? 'bg-emerald-600/35 text-emerald-100'
+                            : mode.id === 'notes'
+                            ? 'bg-amber-600/35 text-amber-100'
+                            : 'bg-blue-600/35 text-blue-100'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
+
+                {hasNotes && activeCompareMode !== 'original' && (
+                  <div className="flex items-center gap-1">
+                    <div className="flex items-center bg-[#0B0D14] border border-slate-800 rounded-md p-0.5">
+                      {(
+                        [
+                          { id: 'piano', label: t('tonePiano'), disabled: false },
+                          { id: 'synth', label: t('toneSynth'), disabled: false },
+                          {
+                            id: 'voicebank',
+                            label: voicebankName ? `VB: ${voicebankName.slice(0, 8)}` : t('toneVoicebank'),
+                            disabled: !voicebankName,
+                          },
+                        ] as Array<{ id: NoteGuideTone; label: string; disabled: boolean }>
+                      ).map((toneOpt) => (
+                        <button
+                          key={toneOpt.id}
+                          type="button"
+                          disabled={toneOpt.disabled}
+                          onClick={() => onNoteGuideToneChange(toneOpt.id)}
+                          title={
+                            toneOpt.id === 'voicebank' && !voicebankName
+                              ? t('uploadVbFirstTitle')
+                              : undefined
+                          }
+                          className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-35 ${
+                            noteGuideTone === toneOpt.id
+                              ? toneOpt.id === 'voicebank'
+                                ? 'bg-violet-600/40 text-violet-100'
+                                : 'bg-slate-800 text-amber-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {toneOpt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      ref={vbZipInputRef}
+                      type="file"
+                      accept=".zip,application/zip"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) onUploadVoicebankZip(f);
+                        e.target.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={isLoadingVoicebank}
+                      onClick={() => vbZipInputRef.current?.click()}
+                      className="px-2 py-1 rounded bg-[#161B2B] hover:bg-slate-800 border border-violet-500/40 text-[11px] font-medium text-violet-200 whitespace-nowrap shrink-0"
+                      title={t('vbUploadTitle')}
+                    >
+                      {isLoadingVoicebank ? t('vbLoading') : voicebankName ? t('vbChange') : t('vbUpload')}
+                    </button>
+                  </div>
+                )}
+
+                {activeCompareMode === 'compare' && (
+                  <div className="hidden xl:flex items-center gap-2 bg-[#0B0D14] border border-slate-800 rounded-md px-2 py-1 text-[10px] text-slate-300">
+                    <label className="flex items-center gap-1 whitespace-nowrap">
+                      <span className="text-blue-300">{t('volOriginal')}</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={originalVolume}
+                        onChange={(e) => onOriginalVolumeChange(Number(e.target.value))}
+                        className="w-12 accent-blue-500"
+                      />
+                    </label>
+                    <span className="text-slate-700">|</span>
+                    <label className="flex items-center gap-1 whitespace-nowrap">
+                      <span className="text-amber-300">{t('volNotes')}</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={noteGuideVolume}
+                        onChange={(e) => onNoteGuideVolumeChange(Number(e.target.value))}
+                        className="w-12 accent-amber-500"
+                      />
+                    </label>
+                  </div>
+                )}
+              </>
+            );
+          })()}
+
           <button
             type="button"
             onClick={onToggleLoopSection}
-            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium border transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
               loopSection
                 ? 'bg-violet-600/25 border-violet-500/60 text-violet-200'
                 : 'bg-[#161B2B] border-slate-800 text-slate-400 hover:text-slate-200'
             }`}
-            title="선택한 구간 반복 재생"
+            title={t('loopSectionTitle')}
           >
             <Repeat className="w-3.5 h-3.5" />
-            <span>구간 반복</span>
+            <span>{t('loopSection')}</span>
           </button>
 
           <button
             type="button"
             onClick={onToggleMetronome}
-            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium border transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
               metronomeEnabled
                 ? 'bg-blue-600/25 border-blue-500/60 text-blue-200'
                 : 'bg-[#161B2B] border-slate-800 text-slate-400 hover:text-slate-200'
             }`}
-            title="메트로놈 클릭"
+            title={t('metronomeTitle')}
           >
             <Bell className="w-3.5 h-3.5" />
-            <span>메트로놈</span>
+            <span>{t('metronome')}</span>
           </button>
 
           {/* Reference Audio Monitor Mode (Strictly filtering uploaded audio) */}
-          <div className="hidden md:flex items-center bg-[#0B0D14] border border-slate-800 rounded-md p-0.5 ml-1">
-            {(
-              [
-                { id: 'mix', label: '원본 믹스' },
-                { id: 'vocal', label: '보컬 대역' },
-                { id: 'inst', label: '반주 성분' },
-              ] as Array<{ id: MonitorMode; label: string }>
-            ).map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => onMonitorModeChange(m.id)}
-                className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
-                  monitorMode === m.id
-                    ? 'bg-slate-800 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {m.label}
-              </button>
-            ))}
-          </div>
+          {hasAudio && playbackCompareMode !== 'notes' && (
+            <div className="hidden md:flex items-center bg-[#0B0D14] border border-slate-800 rounded-md p-0.5">
+              {(
+                [
+                  { id: 'mix', label: t('monMix') },
+                  { id: 'vocal', label: t('monVocal') },
+                  { id: 'inst', label: t('monInst') },
+                ] as Array<{ id: MonitorMode; label: string }>
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => onMonitorModeChange(m.id)}
+                  className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    monitorMode === m.id
+                      ? m.id === 'vocal'
+                        ? 'bg-violet-600/35 text-violet-100'
+                        : m.id === 'inst'
+                        ? 'bg-cyan-600/35 text-cyan-100'
+                        : 'bg-slate-800 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Timecode, Bar:Beat, BPM, Snap, Zoom */}
@@ -320,10 +521,10 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
                 ? 'bg-blue-600/20 border-blue-500/50 text-blue-200'
                 : 'bg-[#161B2B] border-slate-800 text-slate-400'
             }`}
-            title="격자 스냅"
+            title={t('snapTitle')}
           >
             <Magnet className="w-3.5 h-3.5" />
-            <span>Snap</span>
+            <span>{t('snapLabel')}</span>
           </button>
 
           <div className="flex items-center gap-1">
@@ -331,7 +532,7 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
               type="button"
               onClick={() => onZoomChange(Math.max(25, Math.round(pxPerSec * 0.8)))}
               className="p-1.5 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 text-slate-300"
-              title="축소"
+              title={t('zoomOutTitle')}
             >
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
@@ -339,7 +540,7 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
               type="button"
               onClick={() => onZoomChange(Math.min(320, Math.round(pxPerSec * 1.25)))}
               className="p-1.5 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 text-slate-300"
-              title="확대"
+              title={t('zoomInTitle')}
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
@@ -350,9 +551,9 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
       {/* Synchronized Timeline Scroll Area (Left 56px offset aligns with PianoRoll Keyboard!) */}
       <div className="flex">
         <div className="w-14 shrink-0 bg-[#0E121D] border-r border-slate-800/80 flex flex-col justify-between py-2 px-1.5 text-[10px] font-medium text-slate-500">
-          <span>마디</span>
-          <span>파형</span>
-          <span>구간</span>
+          <span>{t('trackBar')}</span>
+          <span>{t('trackWave')}</span>
+          <span>{t('trackSection')}</span>
         </div>
 
         <div
@@ -426,7 +627,7 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
                       </span>
                       {!sec.allowVocals && width > 70 && (
                         <span className="text-[9px] text-slate-400 whitespace-nowrap">
-                          반주전용
+                          {t('instOnlyBadge')}
                         </span>
                       )}
                     </div>
@@ -448,7 +649,7 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
                         });
                       }}
                       className="absolute top-0 right-0 bottom-0 w-2 cursor-ew-resize hover:bg-white/25"
-                      title="드래그하여 구간 경계 조절"
+                      title={t('dragBoundaryTitle')}
                     />
                   </div>
                 );
@@ -538,13 +739,13 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
                   }
                   className="accent-violet-500"
                 />
-                <span>보컬 허용</span>
+                <span>{t('allowVocalsLabel')}</span>
               </label>
             </>
           ) : (
             <span className="text-[11px] text-slate-500 inline-flex items-center gap-1.5">
               <Columns2 className="w-3.5 h-3.5" />
-              구간 블록을 클릭하여 편집하거나 경계선을 드래그하여 길이를 조절하세요.
+              {t('sectionEmptyGuide')}
             </span>
           )}
         </div>
@@ -556,7 +757,7 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
             className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 whitespace-nowrap"
           >
             <Plus className="w-3 h-3" />
-            <span>구간 추가</span>
+            <span>{t('addSection')}</span>
           </button>
           <button
             type="button"
@@ -565,7 +766,7 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
             className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 disabled:opacity-40 text-[11px] text-slate-300 whitespace-nowrap"
           >
             <Scissors className="w-3 h-3" />
-            <span>분할</span>
+            <span>{t('splitShort')}</span>
           </button>
           <button
             type="button"
@@ -574,7 +775,7 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
             className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 disabled:opacity-40 text-[11px] text-slate-300 whitespace-nowrap"
           >
             <Merge className="w-3 h-3" />
-            <span>병합</span>
+            <span>{t('mergeShort')}</span>
           </button>
           <button
             type="button"
@@ -583,16 +784,16 @@ export const TimelineWaveform: React.FC<TimelineWaveformProps> = ({
             className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#161B2B] hover:bg-rose-950/60 border border-slate-800 disabled:opacity-40 text-[11px] text-slate-300 hover:text-rose-200 whitespace-nowrap"
           >
             <Trash2 className="w-3 h-3" />
-            <span>삭제</span>
+            <span>{t('deleteShort')}</span>
           </button>
           <button
             type="button"
             onClick={onResetSections}
             className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-400 hover:text-slate-200 whitespace-nowrap"
-            title="11개 기본 곡 구조로 초기화"
+            title={t('defaultStructureTitle')}
           >
             <RotateCcw className="w-3 h-3" />
-            <span>기본 구조</span>
+            <span>{t('defaultStructure')}</span>
           </button>
         </div>
       </div>

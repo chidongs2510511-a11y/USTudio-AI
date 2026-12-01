@@ -23,6 +23,7 @@ import {
   generateUstContent,
   validateUstProject,
 } from '../utils/ustExporter';
+import { useI18n } from '../i18n';
 
 interface DictionaryModalProps {
   isOpen: boolean;
@@ -41,6 +42,7 @@ export const DictionaryModal: React.FC<DictionaryModalProps> = ({
   onDeleteEntry,
   onApplyToCurrent,
 }) => {
+  const { t } = useI18n();
   const [source, setSource] = useState('');
   const [language, setLanguage] = useState<LyricLanguage | 'all'>('all');
   const [pronunciation, setPronunciation] = useState('');
@@ -67,10 +69,8 @@ export const DictionaryModal: React.FC<DictionaryModalProps> = ({
       <div className="w-full max-w-2xl bg-[#121622] border border-slate-800 rounded-xl overflow-hidden flex flex-col max-h-[85vh]">
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
           <div>
-            <h3 className="text-sm font-semibold text-white">사용자 정의 발음 사전</h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              특정 단어나 음절의 발음 기호 및 표준 UTAU Alias를 수동 규칙으로 고정합니다.
-            </p>
+            <h3 className="text-sm font-semibold text-white">{t('dictTitle')}</h3>
+            <p className="text-xs text-slate-400 mt-0.5">{t('dictSubtitle')}</p>
           </div>
           <button
             type="button"
@@ -84,7 +84,7 @@ export const DictionaryModal: React.FC<DictionaryModalProps> = ({
         <form onSubmit={handleAdd} className="p-4 border-b border-slate-800/80 grid grid-cols-12 gap-2">
           <input
             type="text"
-            placeholder="원본 음절/단어"
+            placeholder={t('dictSourcePh')}
             value={source}
             onChange={(e) => setSource(e.target.value)}
             className="col-span-3 bg-[#0B0D14] border border-slate-800 rounded px-2.5 py-1.5 text-xs text-slate-100"
@@ -94,17 +94,17 @@ export const DictionaryModal: React.FC<DictionaryModalProps> = ({
             onChange={(e) => setLanguage(e.target.value as LyricLanguage | 'all')}
             className="col-span-2 bg-[#0B0D14] border border-slate-800 rounded px-2 py-1.5 text-xs text-slate-200"
           >
-            <option value="all">전체</option>
-            <option value="ko">한국어</option>
-            <option value="ja">일본어</option>
-            <option value="en">영어</option>
-            <option value="zh-CN">중국어 간체</option>
-            <option value="zh-TW">중국어 번체</option>
-            <option value="es">스페인어</option>
+            <option value="all">{t('dictAllLangs')}</option>
+            <option value="ko">{t('langKo')}</option>
+            <option value="ja">{t('langJa')}</option>
+            <option value="en">{t('langEn')}</option>
+            <option value="zh-CN">{t('langZhCn')}</option>
+            <option value="zh-TW">{t('langZhTw')}</option>
+            <option value="es">{t('langEs')}</option>
           </select>
           <input
             type="text"
-            placeholder="발음 기호"
+            placeholder={t('dictPronPh')}
             value={pronunciation}
             onChange={(e) => setPronunciation(e.target.value)}
             className="col-span-3 bg-[#0B0D14] border border-slate-800 rounded px-2.5 py-1.5 text-xs font-mono text-blue-200"
@@ -121,14 +121,14 @@ export const DictionaryModal: React.FC<DictionaryModalProps> = ({
             className="col-span-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium rounded inline-flex items-center justify-center gap-1"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>추가</span>
+            <span>{t('dictAddBtn')}</span>
           </button>
         </form>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-1.5">
           {entries.length === 0 ? (
             <div className="text-center py-8 text-xs text-slate-500">
-              등록된 사용자 발음 규칙이 없습니다. 위 입력창에서 자주 쓰는 발음을 추가하세요.
+              {t('dictEmpty')}
             </div>
           ) : (
             entries.map((entry) => (
@@ -163,14 +163,14 @@ export const DictionaryModal: React.FC<DictionaryModalProps> = ({
             }}
             className="px-3.5 py-1.5 rounded-md bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white"
           >
-            현재 음절·음표에 즉시 적용
+            {t('dictApplyNow')}
           </button>
           <button
             type="button"
             onClick={onClose}
             className="px-3.5 py-1.5 rounded-md border border-slate-700 text-xs text-slate-300 hover:text-white"
           >
-            닫기
+            {t('closeShort')}
           </button>
         </div>
       </div>
@@ -199,6 +199,7 @@ export const UstExportModal: React.FC<ExportModalProps> = ({
   sections,
   onFixIssues,
 }) => {
+  const { t } = useI18n();
   const [lyricField, setLyricField] = useState<'alias' | 'pronunciation' | 'lyric'>('alias');
   const [includeMode2, setIncludeMode2] = useState(true);
   const [defaultFlags, setDefaultFlags] = useState('');
@@ -255,10 +256,8 @@ export const UstExportModal: React.FC<ExportModalProps> = ({
       <div className="w-full max-w-3xl bg-[#121622] border border-slate-800 rounded-xl overflow-hidden flex flex-col max-h-[88vh]">
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
           <div>
-            <h3 className="text-sm font-semibold text-white">UTAU 표준 UST 내보내기 및 사전 검사</h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              480 PPQN 틱 규격 · 휴지음(R) 자동 삽입 · Mode2 피치/VBR · UTAU / OpenUtau 호환
-            </p>
+            <h3 className="text-sm font-semibold text-white">{t('exportTitle')}</h3>
+            <p className="text-xs text-slate-400 mt-0.5">{t('exportSubtitle')}</p>
           </div>
           <button
             type="button"
@@ -272,7 +271,7 @@ export const UstExportModal: React.FC<ExportModalProps> = ({
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-200">오류 검사 결과</span>
+              <span className="text-xs font-semibold text-slate-200">{t('exportCheckTitle')}</span>
               {hasFixable && (
                 <button
                   type="button"
@@ -280,7 +279,7 @@ export const UstExportModal: React.FC<ExportModalProps> = ({
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-blue-600/25 border border-blue-500/40 hover:bg-blue-600/40 text-xs text-blue-200"
                 >
                   <Wrench className="w-3.5 h-3.5" />
-                  <span>겹침 및 빈 가사 자동 정리</span>
+                  <span>{t('fixIssuesBtn')}</span>
                 </button>
               )}
             </div>
@@ -288,7 +287,7 @@ export const UstExportModal: React.FC<ExportModalProps> = ({
             {issues.length === 0 ? (
               <div className="p-3 rounded-md bg-emerald-950/30 border border-emerald-800/50 text-xs text-emerald-300 flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>모든 음표와 타이밍, 가사 형식이 UTAU UST 표준 검사를 통과했습니다.</span>
+                <span>{t('exportPassMsg')}</span>
               </div>
             ) : (
               <div className="max-h-36 overflow-y-auto space-y-1.5">
@@ -314,7 +313,7 @@ export const UstExportModal: React.FC<ExportModalProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-800/80">
             <div>
               <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                UST Lyric= 출력 기준
+                {t('exportLyricBasis')}
               </label>
               <select
                 value={lyricField}
@@ -323,20 +322,20 @@ export const UstExportModal: React.FC<ExportModalProps> = ({
                 }
                 className="w-full bg-[#0B0D14] border border-slate-800 rounded px-2.5 py-1.5 text-xs text-slate-200"
               >
-                <option value="alias">UTAU Alias (권장)</option>
-                <option value="pronunciation">발음 기호 (Pronunciation)</option>
-                <option value="lyric">원본 가사 음절 (Display Lyric)</option>
+                <option value="alias">{t('exportBasisAlias')}</option>
+                <option value="pronunciation">{t('exportBasisPron')}</option>
+                <option value="lyric">{t('exportBasisLyric')}</option>
               </select>
             </div>
             <div>
               <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                전역 Flags (선택)
+                {t('exportGlobalFlags')}
               </label>
               <input
                 type="text"
                 value={defaultFlags}
                 onChange={(e) => setDefaultFlags(e.target.value)}
-                placeholder="예: g0Y0H0"
+                placeholder="g0Y0H0"
                 className="w-full bg-[#0B0D14] border border-slate-800 rounded px-2.5 py-1.5 text-xs font-mono text-slate-200"
               />
             </div>
@@ -348,22 +347,24 @@ export const UstExportModal: React.FC<ExportModalProps> = ({
                   onChange={(e) => setIncludeMode2(e.target.checked)}
                   className="accent-violet-500"
                 />
-                <span>Mode2 피치·비브라토 포함</span>
+                <span>{t('exportIncludeMode2')}</span>
               </label>
             </div>
           </div>
 
           <div className="space-y-1.5">
-            <span className="block text-xs font-semibold text-slate-200">UST 파일 미리보기</span>
+            <span className="block text-xs font-semibold text-slate-200">
+              {t('exportPreviewTitle')}
+            </span>
             <pre className="bg-[#0B0D14] border border-slate-800 rounded-md p-3 text-[11px] font-mono text-slate-300 max-h-56 overflow-auto leading-relaxed">
-              {ustPreview || '; 내보낼 음표가 없습니다.'}
+              {ustPreview || t('exportPreviewEmpty')}
             </pre>
           </div>
         </div>
 
         <div className="px-5 py-3.5 border-t border-slate-800 bg-[#0E121D] flex items-center justify-between">
           <span className="text-[11px] text-slate-400">
-            보컬 합성이나 음원 렌더링 없이 순수 .ust 프로젝트 파일만 생성됩니다.
+            {t('exportFooterNote')}
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -371,7 +372,7 @@ export const UstExportModal: React.FC<ExportModalProps> = ({
               onClick={onClose}
               className="px-3.5 py-1.5 rounded-md border border-slate-700 text-xs text-slate-300 hover:text-white"
             >
-              취소
+              {t('cancelBtn')}
             </button>
             <button
               type="button"
@@ -380,7 +381,7 @@ export const UstExportModal: React.FC<ExportModalProps> = ({
               className="px-4 py-1.5 rounded-md bg-violet-600 hover:bg-violet-500 disabled:opacity-40 disabled:pointer-events-none text-xs font-semibold text-white inline-flex items-center gap-1.5"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>.ust 다운로드</span>
+              <span>{t('downloadUstBtn')}</span>
             </button>
           </div>
         </div>
@@ -406,6 +407,7 @@ export const OverwriteConfirmModal: React.FC<OverwriteConfirmModalProps> = ({
   onOverwriteAll,
   onCancel,
 }) => {
+  const { t } = useI18n();
   if (!isOpen) return null;
 
   return (
@@ -414,7 +416,7 @@ export const OverwriteConfirmModal: React.FC<OverwriteConfirmModalProps> = ({
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-violet-400" />
-            <h3 className="text-sm font-semibold text-white">수동 편집 음표 보호 확인</h3>
+            <h3 className="text-sm font-semibold text-white">{t('overwriteTitle')}</h3>
           </div>
           <button
             type="button"
@@ -426,12 +428,8 @@ export const OverwriteConfirmModal: React.FC<OverwriteConfirmModalProps> = ({
         </div>
 
         <div className="p-5 space-y-3 text-xs text-slate-300 leading-relaxed">
-          <p>
-            현재 사용자가 직접 수정하거나 고정한 음표 <strong className="text-white font-mono">{protectedCount}개</strong>가 있습니다.
-          </p>
-          <p className="text-slate-400">
-            <span className="text-slate-200 font-medium">{actionLabel}</span> 실행 시 기존 수동 편집 내용을 보호할지, 전체를 새로 덮어쓸지 선택하세요.
-          </p>
+          <p>{t('overwriteDesc1', { n: protectedCount })}</p>
+          <p className="text-slate-400">{t('overwriteDesc2', { action: actionLabel })}</p>
         </div>
 
         <div className="px-5 py-3.5 border-t border-slate-800 bg-[#0E121D] flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2">
@@ -440,21 +438,21 @@ export const OverwriteConfirmModal: React.FC<OverwriteConfirmModalProps> = ({
             onClick={onCancel}
             className="px-3 py-1.5 rounded-md border border-slate-700 text-xs text-slate-300 hover:text-white"
           >
-            취소
+            {t('cancelBtn')}
           </button>
           <button
             type="button"
             onClick={onOverwriteAll}
             className="px-3 py-1.5 rounded-md bg-rose-950/70 hover:bg-rose-900/70 border border-rose-700/60 text-xs font-medium text-rose-200"
           >
-            모두 덮어쓰기
+            {t('overwriteAllBtn')}
           </button>
           <button
             type="button"
             onClick={onPreserveAndRun}
             className="px-3.5 py-1.5 rounded-md bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white"
           >
-            수정 음표 보호 후 실행
+            {t('preserveRunBtn')}
           </button>
         </div>
       </div>
@@ -479,6 +477,7 @@ export const SelfReviewModal: React.FC<SelfReviewModalProps> = ({
   diffs,
   onApproveAndApply,
 }) => {
+  const { t } = useI18n();
   if (!isOpen) return null;
 
   return (
@@ -488,7 +487,7 @@ export const SelfReviewModal: React.FC<SelfReviewModalProps> = ({
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-blue-400" />
             <div>
-              <h3 className="text-sm font-semibold text-white">AI 자체 조교 검수 및 보정안 승인</h3>
+              <h3 className="text-sm font-semibold text-white">{t('selfReviewTitle')}</h3>
               <p className="text-xs text-slate-400 mt-0.5">{summary}</p>
             </div>
           </div>
@@ -504,12 +503,12 @@ export const SelfReviewModal: React.FC<SelfReviewModalProps> = ({
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
           <div className="space-y-2">
             <span className="block text-xs font-semibold text-slate-200">
-              검수 항목 ({issues.length}건)
+              {t('reviewItemsTitle')} ({issues.length})
             </span>
             {issues.length === 0 ? (
               <div className="p-3 rounded-md bg-emerald-950/30 border border-emerald-800/50 text-xs text-emerald-300 flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>가사 연결, 발음 규칙, 프레이즈 타이밍 및 반복 후렴구가 모두 정상입니다.</span>
+                <span>{t('reviewPassMsg')}</span>
               </div>
             ) : (
               <div className="max-h-40 overflow-y-auto space-y-1.5">
@@ -532,11 +531,11 @@ export const SelfReviewModal: React.FC<SelfReviewModalProps> = ({
 
           <div className="space-y-2 pt-2 border-t border-slate-800/80">
             <span className="block text-xs font-semibold text-slate-200">
-              AI 보정 제안 내역 ({diffs.length}개 음표)
+              {t('proposedDiffsTitle')} ({diffs.length})
             </span>
             {diffs.length === 0 ? (
               <div className="p-3 rounded-md bg-[#0B0D14] border border-slate-800 text-xs text-slate-400">
-                추가로 수정할 보정 항목이 없습니다.
+                {t('reviewNoDiffs')}
               </div>
             ) : (
               <div className="max-h-56 overflow-y-auto space-y-1.5">
@@ -550,10 +549,10 @@ export const SelfReviewModal: React.FC<SelfReviewModalProps> = ({
                       <span className="text-[11px] text-blue-300">{d.reason}</span>
                     </div>
                     <div className="text-[11px] font-mono text-slate-400">
-                      이전: {d.beforeSummary}
+                      {t('beforeLabel')}: {d.beforeSummary}
                     </div>
                     <div className="text-[11px] font-mono text-violet-300">
-                      수정안: {d.afterSummary}
+                      {t('afterLabel')}: {d.afterSummary}
                     </div>
                   </div>
                 ))}
@@ -568,7 +567,7 @@ export const SelfReviewModal: React.FC<SelfReviewModalProps> = ({
             onClick={onClose}
             className="px-3.5 py-1.5 rounded-md border border-slate-700 text-xs text-slate-300 hover:text-white"
           >
-            닫기
+            {t('closeShort')}
           </button>
           <button
             type="button"
@@ -576,7 +575,7 @@ export const SelfReviewModal: React.FC<SelfReviewModalProps> = ({
             disabled={diffs.length === 0}
             className="px-4 py-1.5 rounded-md bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-xs font-semibold text-white"
           >
-            보정안 승인 및 UST 반영
+            {t('approveApplyBtn')}
           </button>
         </div>
       </div>

@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type {
   MusicSection,
+  PitchContourPoint,
   QuantizeGrid,
   UstNote,
 } from '../types/ust';
@@ -25,11 +26,13 @@ import {
   midiToNoteName,
   snapSecToGrid,
 } from '../utils/musicTheory';
+import { useI18n } from '../i18n';
 
 export type PianoTool = 'select' | 'draw' | 'erase';
 
 interface PianoRollProps {
   notes: UstNote[];
+  pitchContour?: PitchContourPoint[];
   sections: MusicSection[];
   selectedNoteIds: string[];
   bpm: number;
@@ -52,6 +55,8 @@ interface PianoRollProps {
   onShiftLyrics: (direction: 'left' | 'right') => void;
   onSplitSelectedNote: () => void;
   onMergeSelectedWithNext: () => void;
+  onDistributeNoteLyric?: (noteId: string, text: string) => void;
+  onPreviewNote?: (note: UstNote) => void;
 }
 
 const MIN_MIDI = 36; // C2
@@ -69,6 +74,7 @@ interface MarqueeBox {
 
 export const PianoRoll: React.FC<PianoRollProps> = ({
   notes,
+  pitchContour = [],
   sections,
   selectedNoteIds,
   bpm,
@@ -91,10 +97,14 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   onShiftLyrics,
   onSplitSelectedNote,
   onMergeSelectedWithNext,
+  onDistributeNoteLyric,
+  onPreviewNote,
 }) => {
+  const { t } = useI18n();
   const [tool, setTool] = useState<PianoTool>('select');
   const [rowHeight, setRowHeight] = useState(20);
   const [showPitchOverlay, setShowPitchOverlay] = useState(true);
+  const [showRawF0, setShowRawF0] = useState(true);
   const [compareOriginal, setCompareOriginal] = useState(false);
   const [marquee, setMarquee] = useState<MarqueeBox | null>(null);
   const [inlineEdit, setInlineEdit] = useState<{
@@ -250,6 +260,33 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
     }
 
+    // 4b. Extracted Raw F0 Vocal Pitch Contour ("음이 어떤지" 실시간 곡선)
+    if (showRawF0 && pitchContour.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.78)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      let started = false;
+      let prevTime = -1;
+      for (const pt of pitchContour) {
+        if (pt.midi < MIN_MIDI || pt.midi > MAX_MIDI) {
+          started = false;
+          continue;
+        }
+        const cx = pt.timeSec * pxPerSec;
+        const cy = (MAX_MIDI - pt.midi + 0.5) * rowHeight;
+        if (!started || prevTime < 0 || pt.timeSec - prevTime > 0.16) {
+          ctx.moveTo(cx, cy);
+          started = true;
+        } else {
+          ctx.lineTo(cx, cy);
+        }
+        prevTime = pt.timeSec;
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // 5. Notes
     const selectedSet = new Set(selectedNoteIds);
     for (const note of notes) {
@@ -290,6 +327,16 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         : 'rgba(191, 219, 254, 0.45)';
       ctx.lineWidth = isSelected || hasError ? 1.5 : 1;
       ctx.stroke();
+
+      // Subtle length articulation bar (bottom accent for sustained >= 0.44s vs crisp attack for short < 0.16s)
+      const noteDurSec = note.endSec - note.startSec;
+      if (noteDurSec >= 0.44 && w > 24) {
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.45)';
+        ctx.fillRect(x + 3, y + h - 2.5, Math.max(4, w - 8), 1.5);
+      } else if (noteDurSec < 0.16 && w >= 8) {
+        ctx.fillStyle = 'rgba(251, 191, 36, 0.6)';
+        ctx.fillRect(x + 1.5, y + 2, 2, Math.max(4, h - 4));
+      }
 
       // Mode2 Pitch Bend (PBS/PBW/PBY) & Vibrato (VBR) Overlay
       if (showPitchOverlay && w > 18) {
@@ -365,20 +412,20 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
 
       // Lyric + Alias label inside note
-      if (w > 18) {
+      if (w > 10) {
         ctx.save();
         ctx.beginPath();
-        ctx.rect(x + 3, y, Math.max(0, w - 12), h);
+        ctx.rect(x + 2, y, Math.max(0, w - 6), h);
         ctx.clip();
         ctx.fillStyle = '#FFFFFF';
         ctx.font = '600 11px "Plus Jakarta Sans", sans-serif';
         const label =
-          note.alias && note.alias !== note.lyric
+          w >= 46 && note.alias && note.alias !== note.lyric
             ? `${note.lyric} [${note.alias}]`
-            : note.pronunciation && note.pronunciation !== note.lyric
+            : w >= 42 && note.pronunciation && note.pronunciation !== note.lyric
             ? `${note.lyric} (${note.pronunciation})`
             : note.lyric || 'la';
-        ctx.fillText(label, x + 5, y + h * 0.72);
+        ctx.fillText(label, x + 4, y + h * 0.72);
         ctx.restore();
       }
     }
@@ -416,10 +463,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     beats,
     bars,
     notes,
+    pitchContour,
     sections,
     selectedNoteIds,
     playheadSec,
     showPitchOverlay,
+    showRawF0,
     compareOriginal,
     marquee,
   ]);
@@ -483,6 +532,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       const updated = [...notes, newNote];
       onChangeNotes(updated, false);
       onSelectNotes([newNote.id]);
+      onPreviewNote?.(newNote);
       dragRef.current = {
         mode: 'draw',
         startX: e.clientX,
@@ -507,6 +557,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         onSelectNotes(nextSelected);
       }
 
+      onPreviewNote?.(hit.note);
       onCommitHistorySnapshot();
       dragRef.current = {
         mode: hit.edge ? 'resize' : 'move',
@@ -721,7 +772,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             }`}
           >
             <MousePointer2 className="w-3.5 h-3.5" />
-            <span>선택</span>
+            <span>{t('toolSelect')}</span>
           </button>
           <button
             type="button"
@@ -733,7 +784,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             }`}
           >
             <Pencil className="w-3.5 h-3.5" />
-            <span>추가</span>
+            <span>{t('toolDraw')}</span>
           </button>
           <button
             type="button"
@@ -745,7 +796,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             }`}
           >
             <Eraser className="w-3.5 h-3.5" />
-            <span>지우개</span>
+            <span>{t('toolErase')}</span>
           </button>
 
           <div className="h-4 w-px bg-slate-800 mx-0.5" />
@@ -759,16 +810,16 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 ? 'bg-blue-600/20 border-blue-500/50 text-blue-200'
                 : 'bg-[#161B2B] border-slate-800 text-slate-400'
             }`}
-            title="박자 격자 스냅 켜기/끄기"
+            title={t('snapToggleTitle')}
           >
             <Magnet className="w-3.5 h-3.5" />
-            <span>스냅</span>
+            <span>{t('snapLabel')}</span>
           </button>
           <select
             value={quantizeGrid}
             onChange={(e) => onQuantizeGridChange(e.target.value as QuantizeGrid)}
             className="bg-[#161B2B] border border-slate-800 rounded px-1.5 py-1 text-xs font-mono tabular-nums text-slate-200 shrink-0"
-            title="스냅 간격"
+            title={t('snapIntervalTitle')}
           >
             <option value="1/4">1/4</option>
             <option value="1/8">1/8</option>
@@ -788,10 +839,23 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 ? 'bg-violet-600/20 border-violet-500/50 text-violet-200'
                 : 'bg-[#161B2B] border-slate-800 text-slate-400'
             }`}
-            title="Mode2 피치 곡선 및 비브라토 표시"
+            title={t('pitchVbrTitle')}
           >
             <Activity className="w-3.5 h-3.5" />
-            <span>피치·VBR</span>
+            <span>{t('pitchVbrOverlay')}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowRawF0((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
+              showRawF0
+                ? 'bg-emerald-600/20 border-emerald-500/50 text-emerald-200'
+                : 'bg-[#161B2B] border-slate-800 text-slate-400'
+            }`}
+            title={t('rawF0Title')}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>{t('rawF0Overlay')}</span>
           </button>
           <button
             type="button"
@@ -801,10 +865,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 ? 'bg-amber-600/20 border-amber-500/50 text-amber-200'
                 : 'bg-[#161B2B] border-slate-800 text-slate-400'
             }`}
-            title="원본 추출 음정과 AI 보정 음정 비교"
+            title={t('compareOrigTitle')}
           >
             <GitCompare className="w-3.5 h-3.5" />
-            <span>원본 비교</span>
+            <span>{t('compareOrigOverlay')}</span>
           </button>
         </div>
 
@@ -815,28 +879,28 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             onClick={onSelectPhrase}
             disabled={!hasSelection}
             className="px-2 py-1 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 disabled:opacity-40 text-[11px] text-slate-300 whitespace-nowrap shrink-0"
-            title="선택된 음표가 속한 프레이즈 전체 선택"
+            title={t('selectPhraseTitle')}
           >
-            프레이즈 선택
+            {t('selectPhrase')}
           </button>
           <button
             type="button"
             onClick={() => onShiftLyrics('left')}
             disabled={!hasSelection}
             className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 disabled:opacity-40 text-[11px] text-slate-300 whitespace-nowrap shrink-0"
-            title="가사 앞 음표로 1칸 이동"
+            title={t('lyricLeftTitle')}
           >
             <ArrowLeft className="w-3 h-3" />
-            <span>가사</span>
+            <span>{t('lyricShiftLabel')}</span>
           </button>
           <button
             type="button"
             onClick={() => onShiftLyrics('right')}
             disabled={!hasSelection}
             className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 disabled:opacity-40 text-[11px] text-slate-300 whitespace-nowrap shrink-0"
-            title="가사 뒤 음표로 1칸 밀기"
+            title={t('lyricRightTitle')}
           >
-            <span>가사</span>
+            <span>{t('lyricShiftLabel')}</span>
             <ArrowRight className="w-3 h-3" />
           </button>
           <button
@@ -844,20 +908,20 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             onClick={onSplitSelectedNote}
             disabled={selectedNoteIds.length !== 1}
             className="inline-flex items-center gap-1 px-1.5 py-1 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 disabled:opacity-40 text-[11px] text-slate-300 whitespace-nowrap shrink-0"
-            title="선택 음표 2분할"
+            title={t('splitNoteTitle')}
           >
             <Scissors className="w-3 h-3" />
-            <span>분할</span>
+            <span>{t('splitShort')}</span>
           </button>
           <button
             type="button"
             onClick={onMergeSelectedWithNext}
             disabled={selectedNoteIds.length !== 1}
             className="inline-flex items-center gap-1 px-1.5 py-1 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 disabled:opacity-40 text-[11px] text-slate-300 whitespace-nowrap shrink-0"
-            title="다음 음표와 연결/합치기"
+            title={t('mergeNoteTitle')}
           >
             <Merge className="w-3 h-3" />
-            <span>연결</span>
+            <span>{t('mergeNoteBtn')}</span>
           </button>
 
           <div className="h-4 w-px bg-slate-800 mx-0.5" />
@@ -866,7 +930,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             type="button"
             onClick={() => setRowHeight((h) => Math.max(12, h - 3))}
             className="p-1 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 text-slate-300 shrink-0"
-            title="세로 축소"
+            title={t('vZoomOutTitle')}
           >
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
@@ -874,7 +938,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             type="button"
             onClick={() => setRowHeight((h) => Math.min(32, h + 3))}
             className="p-1 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 text-slate-300 shrink-0"
-            title="세로 확대"
+            title={t('vZoomInTitle')}
           >
             <ZoomIn className="w-3.5 h-3.5" />
           </button>
@@ -882,7 +946,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             type="button"
             onClick={() => onZoomChange(Math.max(24, Math.round(pxPerSec * 0.8)))}
             className="px-1.5 py-1 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 text-[11px] font-mono text-slate-400 shrink-0"
-            title="가로 축소"
+            title={t('hZoomOutTitle')}
           >
             -
           </button>
@@ -893,7 +957,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
             type="button"
             onClick={() => onZoomChange(Math.min(360, Math.round(pxPerSec * 1.25)))}
             className="px-1.5 py-1 rounded bg-[#161B2B] hover:bg-slate-800 border border-slate-800 text-[11px] font-mono text-slate-400 shrink-0"
-            title="가로 확대"
+            title={t('hZoomInTitle')}
           >
             +
           </button>
@@ -988,7 +1052,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 type="text"
                 value={inlineEdit.lyric}
                 onChange={(e) => setInlineEdit({ ...inlineEdit, lyric: e.target.value })}
-                placeholder="가사"
+                placeholder={t('syllablePlaceholder')}
                 className="w-16 bg-[#0B0D14] border border-slate-700 rounded px-1.5 py-1 text-xs text-white"
               />
               <input
@@ -997,7 +1061,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 onChange={(e) =>
                   setInlineEdit({ ...inlineEdit, pronunciation: e.target.value })
                 }
-                placeholder="발음"
+                placeholder={t('pronPlaceholder')}
                 className="w-16 bg-[#0B0D14] border border-slate-700 rounded px-1.5 py-1 text-xs font-mono text-blue-200"
               />
               <input
@@ -1011,14 +1075,27 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                 type="submit"
                 className="px-2 py-1 rounded bg-violet-600 hover:bg-violet-500 text-xs font-medium text-white whitespace-nowrap shrink-0"
               >
-                적용
+                {t('applyShort')}
               </button>
+              {onDistributeNoteLyric && Array.from(inlineEdit.lyric.trim()).length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDistributeNoteLyric(inlineEdit.noteId, inlineEdit.lyric);
+                    setInlineEdit(null);
+                  }}
+                  className="px-2 py-1 rounded bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white whitespace-nowrap shrink-0"
+                  title={t('perCharTitle')}
+                >
+                  {t('perCharShort')}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setInlineEdit(null)}
                 className="px-2 py-1 rounded bg-slate-800 text-xs text-slate-300 whitespace-nowrap shrink-0"
               >
-                닫기
+                {t('closeShort')}
               </button>
             </form>
           )}

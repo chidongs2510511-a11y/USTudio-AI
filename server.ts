@@ -163,7 +163,7 @@ async function createApp() {
         quantizeGrid: ['1/32', '1/16', '1/8', '1/4', 'none'].includes(rawSettings.quantizeGrid)
           ? rawSettings.quantizeGrid
           : '1/16',
-        minNoteDurationMs: Math.max(40, Math.min(400, Number(rawSettings.minNoteDurationMs) || 50)),
+        minNoteDurationMs: Math.max(70, Math.min(400, Number(rawSettings.minNoteDurationMs) || 100)),
         autoAddLyricNotes: rawSettings.autoAddLyricNotes !== false,
         timeSignature: ['4/4', '3/4', '6/8'].includes(rawSettings.timeSignature)
           ? rawSettings.timeSignature

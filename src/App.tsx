@@ -51,8 +51,15 @@ import {
   resolveOtoForNote,
   type LoadedVoicebank,
 } from './utils/voicebank';
+import { useI18n, type TranslationKey } from './i18n';
 
-async function parseApiJson<T>(res: Response, fallbackMsg: string): Promise<T & { error?: string }> {
+type TFn = (key: TranslationKey, vars?: Record<string, string | number>) => string;
+
+async function parseApiJson<T>(
+  res: Response,
+  fallbackMsg: string,
+  t?: TFn
+): Promise<T & { error?: string }> {
   const raw = await res.text();
   let parsed: (T & { error?: string }) | null = null;
   if (raw) {
@@ -67,15 +74,23 @@ async function parseApiJson<T>(res: Response, fallbackMsg: string): Promise<T & 
       throw new Error(parsed.error);
     }
     if (res.status === 413) {
-      throw new Error('업로드된 음원 파일 용량이 너무 큽니다. 더 작은 파일이나 MP3 형식을 사용해 주세요.');
+      throw new Error(
+        t
+          ? t('errUploadTooLarge')
+          : '업로드된 음원 파일 용량이 너무 큽니다. 더 작은 파일이나 MP3 형식을 사용해 주세요.'
+      );
     }
     if (res.status === 502 || res.status === 504) {
-      throw new Error('서버 응답 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.');
+      throw new Error(
+        t ? t('errServerTimeout') : '서버 응답 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.'
+      );
     }
     throw new Error(`${fallbackMsg} (HTTP ${res.status})`);
   }
   if (!parsed) {
-    throw new Error(`${fallbackMsg}: 서버 응답 형식이 올바르지 않습니다.`);
+    throw new Error(
+      t ? t('errInvalidJson', { msg: fallbackMsg }) : `${fallbackMsg}: 서버 응답 형식이 올바르지 않습니다.`
+    );
   }
   return parsed;
 }
@@ -91,13 +106,14 @@ const DEFAULT_SETTINGS: AnalysisSettings = {
   separationStrength: 0.75,
   sensitivity: 0.65,
   quantizeGrid: '1/16',
-  minNoteDurationMs: 50,
+  minNoteDurationMs: 100,
   autoAddLyricNotes: true,
   timeSignature: '4/4',
   manualBpm: null,
 };
 
 export default function App() {
+  const { t } = useI18n();
   const [projectName, setProjectName] = useState('Untitled UST Project');
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null);
@@ -916,14 +932,11 @@ export default function App() {
       }
       showToast(
         'info',
-        `${file.name} 로드 완료 (${decoded.duration.toFixed(1)}초). '음원 멜로디 분석 실행'을 클릭하세요.`
+        t('toastAudioLoaded', { name: file.name, sec: decoded.duration.toFixed(1) })
       );
     } catch {
       setAudioBuffer(null);
-      showToast(
-        'info',
-        `${file.name} 선택됨 (브라우저 미리듣기 디코딩은 제한되지만 서버 음원 분석을 실행할 수 있습니다).`
-      );
+      showToast('info', t('toastAudioSelectedLimit', { name: file.name }));
     }
   };
 
@@ -957,32 +970,39 @@ export default function App() {
         } else if (playbackCompareMode === 'original') {
           setPlaybackCompareMode('compare');
         }
+        const matchedPart =
+          notes.length > 0
+            ? t('toastVoicebankMatchedPart', { matched, total: notes.length })
+            : '';
         showToast(
           'info',
-          `보이스뱅크 '${loaded.name}' 로드 완료 (.wav ${loaded.wavCount}개, oto ${loaded.otoCount}개${
-            notes.length > 0 ? `, 현재 음표 매칭 ${matched}/${notes.length}개` : ''
-          })`
+          t('toastVoicebankLoaded', {
+            name: loaded.name,
+            wav: loaded.wavCount,
+            oto: loaded.otoCount,
+            matchedPart,
+          })
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        showToast('error', `보이스뱅크 ZIP 로드 실패: ${msg}`);
+        showToast('error', t('toastVoicebankFail', { msg }));
       } finally {
         setIsLoadingVoicebank(false);
       }
     },
-    [audioBuffer, notes, playbackCompareMode, showToast]
+    [audioBuffer, notes, playbackCompareMode, showToast, t]
   );
 
   const handleClearVoicebank = useCallback(() => {
     setVoicebank(null);
     setNoteGuideTone((prev) => (prev === 'voicebank' ? 'synth' : prev));
-    showToast('info', '업로드된 보이스뱅크를 해제했습니다.');
-  }, [showToast]);
+    showToast('info', t('toastVoicebankCleared'));
+  }, [showToast, t]);
 
   const convertLyricsText = useCallback(
     async (textToConvert: string, silent = false): Promise<LyricSyllableToken[] | null> => {
       if (!textToConvert.trim()) {
-        if (!silent) showToast('error', '변환할 가사를 입력하세요.');
+        if (!silent) showToast('error', t('toastEnterLyrics'));
         return null;
       }
       setIsConvertingLyrics(true);
@@ -1002,7 +1022,7 @@ export default function App() {
           tokens?: LyricSyllableToken[];
           usedGemini?: boolean;
           warning?: string;
-        }>(res, '가사 발음 변환 실패');
+        }>(res, t('errPhoneticFail'), t);
         const nextTokens = data.tokens || [];
         setSyllables(nextTokens);
         lastConvertedSigRef.current = `${language}|${aliasMode}|${textToConvert.trim()}`;
@@ -1010,7 +1030,7 @@ export default function App() {
           setPhoneticNotice(data.warning);
         }
         if (!silent) {
-          showToast('info', `가사 ${nextTokens.length}음절 및 발음 변환 완료`);
+          showToast('info', t('toastPhoneticDone', { count: nextTokens.length }));
         }
         return nextTokens;
       } catch (err) {
@@ -1021,13 +1041,13 @@ export default function App() {
         setIsConvertingLyrics(false);
       }
     },
-    [aliasMode, customDictionary, language, showToast]
+    [aliasMode, customDictionary, language, showToast, t]
   );
 
   // Run Server DSP Audio Analysis (FFmpeg + YIN F0 + Spectral Flux BPM + Gemini Placement)
   const executeAudioAnalysis = async (preserveManualEdits: boolean) => {
     if (!audioFile) {
-      showToast('error', '먼저 분석할 MP3 또는 WAV 음원 파일을 업로드하세요.');
+      showToast('error', t('toastUploadAudioFirst'));
       return;
     }
 
@@ -1059,7 +1079,7 @@ export default function App() {
         body: form,
       });
 
-      const data = await parseApiJson<AudioAnalysisResult>(res, '서버 오디오 분석 오류');
+      const data = await parseApiJson<AudioAnalysisResult>(res, t('errAnalyzeAudio'), t);
 
       commitHistorySnapshot();
       setAnalysisResult(data);
@@ -1144,7 +1164,7 @@ export default function App() {
               const alignData = await parseApiJson<{
                 notes?: UstNote[];
                 warnings?: AlignmentWarning[];
-              }>(alignRes, '음표 가사 자동 배치 오류');
+              }>(alignRes, t('errAlignNotes'), t);
               if (alignData.notes && alignData.notes.length > 0) {
                 finalNotes = alignData.notes;
                 setAlignmentWarnings(alignData.warnings || []);
@@ -1163,25 +1183,31 @@ export default function App() {
       if (finalNotes.length === 0) {
         showToast(
           'info',
-          `분석 완료 (${data.detectedBpm.toFixed(1)} BPM) — 보컬 음표가 감지되지 않았습니다. 감지 민감도를 높이거나 구간 보컬 허용을 확인하세요.`
+          t('toastNoVocalDetected', { bpm: data.detectedBpm.toFixed(1) })
         );
       } else if (preserveManualEdits) {
         showToast(
           'info',
-          `음원·가사·조교 통합 분석 완료: 수동 수정 음표 ${protectedCount}개 보호 후 총 ${finalNotes.length}개 음표 반영${
-            alignedTokensCount > 0 ? ' (1글자씩 자동 배치·조교 적용)' : ' (자동 조교 적용)'
-          }`
+          t('toastJointProtectedDone', {
+            protectedCount,
+            total: finalNotes.length,
+            suffix: alignedTokensCount > 0 ? t('toastSuffixAligned') : t('toastSuffixTuned'),
+          })
         );
       } else {
+        const suffix =
+          alignedTokensCount > 0
+            ? autoTranscribed
+              ? t('toastSuffixTranscribed', { count: alignedTokensCount })
+              : t('toastSuffixLyricsApplied', { count: alignedTokensCount })
+            : t('toastSuffixAutoTuned');
         showToast(
           'info',
-          `음원·가사·조교 통합 분석 완료: ${data.detectedBpm.toFixed(1)} BPM · ${finalNotes.length}개 음표 배치${
-            alignedTokensCount > 0
-              ? autoTranscribed
-                ? ` · 추출 가사 ${alignedTokensCount}음절 1글자씩 조교 완료`
-                : ` · 가사 ${alignedTokensCount}음절 1글자씩 조교 완료`
-              : ' · 자동 조교 적용'
-          }`
+          t('toastJointDone', {
+            bpm: data.detectedBpm.toFixed(1),
+            total: finalNotes.length,
+            suffix,
+          })
         );
       }
     } catch (err) {
@@ -1194,7 +1220,7 @@ export default function App() {
 
   const handleRunAudioAnalysis = () => {
     if (!audioFile) {
-      showToast('error', '먼저 분석할 MP3 또는 WAV 음원 파일을 업로드하세요.');
+      showToast('error', t('toastUploadAudioFirst'));
       return;
     }
     const protectedCount = notes.filter((n) => n.userModified).length;
@@ -1220,7 +1246,7 @@ export default function App() {
     }
 
     if (notes.length === 0) {
-      showToast('error', '먼저 음원을 분석하거나 피아노 롤에 음표를 생성하세요.');
+      showToast('error', t('toastAnalyzeOrAddNotesFirst'));
       return;
     }
 
@@ -1247,16 +1273,14 @@ export default function App() {
         notes?: UstNote[];
         warnings?: AlignmentWarning[];
         usedGemini?: boolean;
-      }>(res, '음표 배치 실패');
+      }>(res, t('errAlignFail'), t);
 
       commitHistorySnapshot();
       setNotes(data.notes || []);
       setAlignmentWarnings(data.warnings || []);
       showToast(
         'info',
-        preserveManualEdits
-          ? '수동 편집 음표를 보호하며 가사를 1글자씩 노트에 배치했습니다.'
-          : '구간 구조에 맞춰 전체 음표에 가사를 1글자씩 재적용했습니다.'
+        preserveManualEdits ? t('toastAlignProtected') : t('toastAlignAll')
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1268,7 +1292,7 @@ export default function App() {
 
   const handleAlignLyrics = () => {
     if (notes.length === 0) {
-      showToast('error', '먼저 음원을 분석하거나 피아노 롤에 음표를 생성하세요.');
+      showToast('error', t('toastAnalyzeOrAddNotesFirst'));
       return;
     }
     const protectedCount = notes.filter((n) => n.userModified).length;
@@ -1282,7 +1306,7 @@ export default function App() {
   // AI Self-Review & Proposed Correction Approval
   const handleRunSelfReview = async () => {
     if (notes.length === 0) {
-      showToast('error', '검수할 음표가 없습니다.');
+      showToast('error', t('toastNoNotesToAudit'));
       return;
     }
     setIsAuditing(true);
@@ -1308,11 +1332,11 @@ export default function App() {
         correctedNotes?: UstNote[];
         proposedDiffs?: ProposedNoteEdit[];
         reviewSummary?: string;
-      }>(res, 'AI 자체 조교 검수 실패');
+      }>(res, t('errSelfReviewFail'), t);
 
       setSelfReviewData({
         isOpen: true,
-        summary: data.reviewSummary || 'AI 자체 조교 검수가 완료되었습니다.',
+        summary: data.reviewSummary || t('toastSelfReviewDone'),
         issues: data.issues || [],
         diffs: data.proposedDiffs || [],
         correctedNotes: data.correctedNotes || notes,
@@ -1330,13 +1354,13 @@ export default function App() {
     commitHistorySnapshot();
     setNotes(selfReviewData.correctedNotes);
     setSelfReviewData(null);
-    showToast('info', 'AI 보정안이 승인되어 피아노 롤 및 UST에 반영되었습니다.');
+    showToast('info', t('toastSelfReviewApproved'));
   };
 
   // TopBar Combined AI Analysis Action
   const handleRunTopAiAnalysis = async () => {
     if (!audioFile) {
-      showToast('error', '왼쪽 패널에서 MP3/WAV 음원을 먼저 업로드하세요.');
+      showToast('error', t('toastUploadFromLeftFirst'));
       return;
     }
     handleRunAudioAnalysis();
@@ -1552,7 +1576,7 @@ export default function App() {
         };
       })
     );
-    showToast('info', '원본 분석 음정 및 타이밍으로 복원했습니다.');
+    showToast('info', t('toastRestoredOriginal'));
   };
 
   const handleDeleteSelectedNotes = useCallback(() => {
@@ -1719,7 +1743,7 @@ export default function App() {
       applied++;
     }
     setNotes(updated);
-    showToast('info', `${applied}개 음표에 가사를 한 글자씩 분배했습니다.`);
+    showToast('info', t('toastDistributedChars', { count: applied }));
   };
 
   const handleSelectPhrase = () => {
@@ -1777,7 +1801,7 @@ export default function App() {
           e.preventDefault();
           const copied = notes.filter((n) => selectedNoteIds.includes(n.id));
           setClipboardNotes(copied);
-          showToast('info', `${copied.length}개 음표 복사됨`);
+          showToast('info', t('toastCopiedNotes', { count: copied.length }));
         }
         return;
       }
@@ -1851,7 +1875,7 @@ export default function App() {
     setHistoryPast([]);
     setHistoryFuture([]);
     setPlayheadSec(0);
-    showToast('info', '새 프로젝트가 초기화되었습니다.');
+    showToast('info', t('toastNewProjectDone'));
   };
 
   const handleSaveProject = () => {
@@ -1887,7 +1911,7 @@ export default function App() {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    showToast('info', `${safeName}.ustproj.json 저장 완료`);
+    showToast('info', t('toastSavedProject', { name: safeName }));
   };
 
   const handleLoadProject = async (file: File) => {
@@ -1896,7 +1920,7 @@ export default function App() {
       if (file.name.toLowerCase().endsWith('.ust')) {
         const parsed = parseUstContent(text);
         if (parsed.notes.length === 0) {
-          throw new Error('.ust 파일에서 불러올 수 있는 음표가 없습니다.');
+          throw new Error(t('errEmptyUstFile'));
         }
         commitHistorySnapshot();
         setProjectName(parsed.projectName || file.name.replace(/\.ust$/i, ''));
@@ -1910,14 +1934,14 @@ export default function App() {
         setSelectedNoteIds([]);
         showToast(
           'info',
-          `UST 파일 불러오기 완료 (${parsed.notes.length}개 음표, ${parsed.bpm} BPM, 조교 정보 유지됨)`
+          t('toastUstLoaded', { count: parsed.notes.length, bpm: parsed.bpm })
         );
         return;
       }
 
       const data = JSON.parse(text) as UstProjectFile;
       if (!data || !Array.isArray(data.notes) || !Array.isArray(data.sections)) {
-        throw new Error('올바른 .ustproj.json 또는 .ust 파일이 아닙니다.');
+        throw new Error(t('errInvalidProjectFile'));
       }
       commitHistorySnapshot();
       setProjectName(data.name || 'Loaded Project');
@@ -1937,11 +1961,11 @@ export default function App() {
       if (data.analysisSettings) setAnalysisSettings(data.analysisSettings);
       showToast(
         'info',
-        `프로젝트 불러오기 완료 (${data.notes.length}개 음표). 원음 재생이 필요하면 음원 파일을 다시 연결하세요.`
+        t('toastProjectLoaded', { count: data.notes.length })
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      showToast('error', `파일 불러오기 실패: ${msg}`);
+      showToast('error', t('errFileLoadFail', { msg }));
     }
   };
 
@@ -1969,7 +1993,7 @@ export default function App() {
 
     setSyllables((prev) => prev.map((s) => applyToItem(s)));
     setNotes((prev) => prev.map((n) => applyToItem(n)));
-    showToast('info', '발음 사전 규칙을 현재 음절과 음표에 적용했습니다.');
+    showToast('info', t('toastDictApplied'));
   };
 
   const selectedNotes = useMemo(
@@ -2186,7 +2210,7 @@ export default function App() {
         onFixIssues={() => {
           commitHistorySnapshot();
           setNotes((prev) => fixOverlappingAndInvalidNotes(prev, bpm));
-          showToast('info', '겹친 음표와 빈 가사를 자동 정리했습니다.');
+          showToast('info', t('toastFixedOverlaps'));
         }}
       />
 
@@ -2195,8 +2219,8 @@ export default function App() {
         protectedCount={overwriteConfirm?.protectedCount || 0}
         actionLabel={
           overwriteConfirm?.action === 'analyze'
-            ? '음원·가사·조교 통합 분석'
-            : '가사·조교 재적용'
+            ? t('overwriteActionAnalyze')
+            : t('overwriteActionAlign')
         }
         onPreserveAndRun={() => {
           const action = overwriteConfirm?.action;

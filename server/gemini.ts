@@ -17,6 +17,7 @@ import {
   findAcousticSplitTimes,
   findActiveVocalWindowsInRange,
   sampleVocalPitchAtTime,
+  summarizeVocalPitchTimeline,
   type PitchFrame,
 } from './dsp.ts';
 import {
@@ -58,6 +59,51 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+function isRetryableGeminiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|timeout|응답 시간 초과|ECONNRESET|ETIMEDOUT|fetch failed/i.test(
+    msg
+  );
+}
+
+async function generateGeminiContentWithRetry(
+  ai: GoogleGenAI,
+  label: string,
+  buildRequest: (model: string) => Parameters<typeof ai.models.generateContent>[0],
+  perAttemptTimeoutMs = 22000
+): Promise<{ text: string; modelUsed: string }> {
+  const attempts: Array<{ model: string; delayMs: number }> = [
+    { model: 'gemini-4-hydrogen', delayMs: 0 },
+    { model: 'gemini-4-hydrogen', delayMs: 800 },
+    { model: 'gemini-3.1-flash-lite', delayMs: 1200 },
+  ];
+
+  let lastErr: unknown;
+  for (let i = 0; i < attempts.length; i++) {
+    const { model, delayMs } = attempts[i];
+    if (delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+    try {
+      const response = await withTimeout(
+        ai.models.generateContent(buildRequest(model)),
+        perAttemptTimeoutMs,
+        label
+      );
+      return { text: (response.text ?? '{}').trim(), modelUsed: model };
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[Gemini:${label}] attempt ${i + 1} (${model}) failed: ${msg}`);
+      if (!isRetryableGeminiError(err) && i === 0) {
+        // Non-transient error (e.g. schema quirk): still allow flash-lite fallback or fail cleanly
+        break;
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
 const LANGUAGE_LABELS: Record<LyricLanguage, string> = {
@@ -215,17 +261,37 @@ export async function analyzeAudioPlacementWithGemini(params: {
   let geminiTuningSummary: string | undefined;
   let transcribedLyrics: string | undefined;
   let usedGemini = false;
+  let geminiErrorNote: string | undefined;
   const slurNoteIds = new Set<string>();
   const vibratoNoteIds = new Set<string>();
   const scoopNoteIds = new Set<string>();
   const breathEndNoteIds = new Set<string>();
 
+  interface MatchedPlacementSpan {
+    tokenStart: number;
+    tokenEnd: number;
+    startSec: number;
+    endSec: number;
+    expectedPitchMidi?: number;
+    confidence?: number;
+    reason?: string;
+  }
+  interface FineSyllableHit {
+    tokenIndex: number;
+    startSec: number;
+    endSec: number;
+    midi?: number;
+  }
+  let matchedPlacements: MatchedPlacementSpan[] = [];
+  let fineSyllableMatches: FineSyllableHit[] = [];
+
   if (ai) {
     try {
-      const compactNotes = initialNotes.slice(0, 180).map((n, idx) => ({
+      const compactNotes = initialNotes.slice(0, 220).map((n, idx) => ({
         i: idx,
         s: Number(n.startSec.toFixed(2)),
         e: Number(n.endSec.toFixed(2)),
+        ms: Math.round((n.endSec - n.startSec) * 1000),
         m: n.midi,
         p: formatMidiName(n.midi),
         c: n.confidence ?? 0.7,
@@ -235,42 +301,46 @@ export async function analyzeAudioPlacementWithGemini(params: {
         })?.name,
       }));
 
-      // Group prepared tokens by lineIndex for joint song + lyric reasoning
-      const lyricLinesSummary: Array<{ lineIndex: number; sectionHint?: string; syllables: string[] }> = [];
-      if (preparedTokens.length > 0) {
-        for (const tok of preparedTokens) {
-          let grp = lyricLinesSummary.find((g) => g.lineIndex === tok.lineIndex);
-          if (!grp) {
-            grp = { lineIndex: tok.lineIndex, sectionHint: tok.sectionHint, syllables: [] };
-            lyricLinesSummary.push(grp);
-          }
-          grp.syllables.push(tok.text);
-        }
-      }
+      const pitchTimeline = summarizeVocalPitchTimeline(
+        durationSec,
+        pitchFrames,
+        pitchContour,
+        vocalFlux
+      );
+
+      // Indexed 1-character syllable tokens so Gemini can match audio sung lyrics + pitch directly to exact token indices
+      const indexedTokens = preparedTokens.slice(0, 260).map((tok, idx) => ({
+        idx,
+        ch: tok.text,
+        pron: tok.pronunciation,
+        line: tok.lineIndex,
+        sec: tok.sectionHint || undefined,
+      }));
 
       const lyricsPromptBlock =
         preparedTokens.length > 0
           ? `
-User Lyrics Context (analyze SONG AUDIO + NOTES + LYRICS TOGETHER):
-- Language: ${LANGUAGE_LABELS[preferredLanguage]}
-- Total lyric syllables/characters: ${preparedTokens.length} vs ${initialNotes.length} candidate DSP notes
-- Lyrics grouped by line & section tag:
-${JSON.stringify(lyricLinesSummary.slice(0, 40))}
-Joint Song+Lyrics Tasks:
-- Listen to how the singer delivers these exact lyric phrases in the audio.
-- Identify candidate notes that hold multiple sung syllables from the lyrics (return splitTargets with { index, parts } where parts=2..8).
-- If sung lyric syllables are heard in the audio where no candidate note exists yet, return addNotes ([{ startSec, endSec, midi }]) so those lyric notes are added directly on the Piano Roll.
-- Identify consecutive candidate notes that belong to a single syllable pitch-scoop/vibrato (mergeWithNextIndices).
-- Identify ornamental/melisma notes that sustain a previous vowel rather than starting a new lyric syllable (slurIndices).
-- Identify candidate notes that are pure breath/bleed where no lyric syllable is sung (dropIndices).
-- In lyricSyncSummary, summarize in 1-2 Korean sentences how the song melody, phrasing, and lyrics align together.`
+User 1-Character Lyric Tokens (${preparedTokens.length} syllables total, language: ${LANGUAGE_LABELS[preferredLanguage]}):
+${JSON.stringify(indexedTokens)}
+
+CRITICAL SONG-LYRIC + PITCH MATCHING TASKS:
+1. Listen closely to the attached vocal audio to hear WHAT words/syllables are actually sung and AT WHAT TIMESTAMPS and PITCHES (cross-checked with Vocal F0 Pitch Timeline & Active Windows below).
+2. Populate heardPhrases: list each distinct sung vocal phrase you hear with { startSec, endSec, heardText, avgMidi }.
+3. Populate matchedPlacements: compare the sung sounds/lyrics inside the audio against the User 1-Character Lyric Tokens (by phonetic resemblance in ${LANGUAGE_LABELS[preferredLanguage]} including Korean liaison/vowels/consonants, AND matching melodic pitch contour / rhythm).
+   - For each contiguous block of user syllables [tokenStart..tokenEnd] that matches or strongly resembles what is actually sung during [startSec..endSec] at pitch ~expectedPitchMidi, emit { tokenStart, tokenEnd, startSec, endSec, expectedPitchMidi, confidence, reason }.
+   - DO NOT blindly place lyrics onto instrumental intros, silence, or mismatched melodies! If the user entered only partial lyrics (e.g. only chorus) or a phrase starts later in the audio, anchor ONLY where the sung audio sound + pitch actually matches!
+4. Populate fineSyllableMatches: for key syllables or phrases where exact 1-character timestamps and sung MIDI pitches are clear in the audio, emit { tokenIndex, startSec, endSec, midi } (keeping natural note duration >= 0.11s unless rapid).
+5. Preserve natural sustained/medium vocal notes (do NOT over-split long held vowels into tiny stubs; only split via splitTargets with parts=2..6 when multiple distinct syllables are genuinely sung inside one candidate note).
+6. If heard vocal syllables matching the lyrics exist where DSP missed notes, add them in addNotes ([{ startSec, endSec, midi }]) with natural durations (>= 0.12s).
+7. In lyricSyncSummary, summarize in 1-2 Korean sentences which lyric phrases matched the audio vocals and pitches.`
           : `
 No user lyrics provided yet:
-- transcribedLyrics: listen carefully and transcribe the sung lyrics line by line in ${LANGUAGE_LABELS[preferredLanguage]} (or actual sung language) if vocals/words are clearly audible; otherwise return "".
-- lyricSyncSummary: return concise Korean note on detected vocal phrasing for lyrics.`;
+- heardPhrases: listen carefully and transcribe each sung vocal phrase with { startSec, endSec, heardText, avgMidi }.
+- transcribedLyrics: full sung lyrics line by line in ${LANGUAGE_LABELS[preferredLanguage]} (or actual sung language) if vocals/words are clearly audible; otherwise "".
+- lyricSyncSummary: concise Korean summary of the transcribed vocal phrases and pitch contour.`;
 
-      const textPrompt = `You are a professional vocal melody analyst and UTAU UST tuning engineer.
-Listen to the separated vocal audio (if attached) and jointly analyze SONG AUDIO + LYRICS + UTAU TUNING together (${bpm} BPM, ${durationSec.toFixed(
+      const textPrompt = `You are a professional vocal melody analyst, phonetic audio-to-lyric aligner, and UTAU UST tuning engineer.
+Listen to the separated vocal audio (if attached) and jointly analyze SONG AUDIO + HEARD LYRICS + PITCH CONTOUR + UTAU TUNING (${bpm} BPM, ${durationSec.toFixed(
         1
       )}s, estimated key ${detectedKey}, Alias Mode: ${aliasMode}, Tuning Style: ${tuningStyle}).
 
@@ -284,22 +354,23 @@ ${JSON.stringify(
   }))
 )}
 
+Vocal F0 Active Windows & Pitch Keyframes (ground-truth detected pitch in MIDI):
+${JSON.stringify(pitchTimeline)}
+
 ${lyricsPromptBlock}
 
-General Melody, Pitch & UTAU Tuning Tasks:
+Melody Refinement & UTAU Tuning Tasks:
 - dropIndices: noise/breath spikes clearly not part of singing (max 15% of notes).
-- mergeWithNextIndices: note indices that should merge with index+1 into one sung syllable.
-- splitTargets: [{ index, parts }] for sustained notes covering multiple distinct syllables (parts=2..8).
-- addNotes: [{ startSec, endSec, midi }] for clearly audible sung syllables missed by DSP.
-- slurIndices: note indices that are melisma/vowel extensions ('-') rather than new syllables.
-- pitchFixes: any obvious octave (+-12) or semitone errors where heard melody differs from detected MIDI.
-- vibratoIndices: note indices where real vocal vibrato is audible in the singing.
-- scoopIndices: note indices where the singer scoops/slides expressively into the pitch.
-- breathEndIndices: note indices that softly taper off or end a vocal breath phrase.
-- placementSummary: concise 1-2 sentence Korean summary of pitch movement, key, and note placement.
-- tuningSummary: concise 1-2 sentence Korean summary of the UTAU tuning strategy (${aliasMode}, ${tuningStyle}: pitch curves, vibrato, PreUtterance/Overlap transitions) tailored to this song and lyrics.
+- mergeWithNextIndices: fragmented consecutive notes belonging to one sustained syllable or vibrato/scoop (merge them back into natural long notes!).
+- splitTargets: [{ index, parts }] ONLY when one long note genuinely holds 2..6 distinct sung syllables (keep each resulting note >= 0.11s).
+- addNotes: [{ startSec, endSec, midi }] for clearly audible sung syllables missed by DSP (>= 0.11s duration).
+- slurIndices: melisma/vowel-extension notes ('-') rather than new syllables.
+- pitchFixes: obvious octave (+-12) or semitone errors where heard melody differs from detected MIDI.
+- vibratoIndices / scoopIndices / breathEndIndices: expressive vocal technique note indices.
+- placementSummary: concise 1-2 sentence Korean summary of pitch movement, note durations, and placement.
+- tuningSummary: concise 1-2 sentence Korean summary of the UTAU tuning strategy (${aliasMode}, ${tuningStyle}).
 
-Candidate notes JSON:
+Candidate DSP notes JSON:
 ${JSON.stringify(compactNotes)}`;
 
       const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
@@ -313,9 +384,11 @@ ${JSON.stringify(compactNotes)}`;
       }
       parts.push({ text: textPrompt });
 
-      const response = await withTimeout(
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+      const { text: rawJson } = await generateGeminiContentWithRetry(
+        ai,
+        'Gemini 음원·가사·음높이·조교 통합 분석',
+        (model) => ({
+          model,
           contents: { parts },
           config: {
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -327,6 +400,48 @@ ${JSON.stringify(compactNotes)}`;
                 placementSummary: { type: Type.STRING },
                 lyricSyncSummary: { type: Type.STRING },
                 tuningSummary: { type: Type.STRING },
+                heardPhrases: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      startSec: { type: Type.NUMBER },
+                      endSec: { type: Type.NUMBER },
+                      heardText: { type: Type.STRING },
+                      avgMidi: { type: Type.INTEGER },
+                    },
+                    required: ['startSec', 'endSec', 'heardText'],
+                  },
+                },
+                matchedPlacements: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      tokenStart: { type: Type.INTEGER },
+                      tokenEnd: { type: Type.INTEGER },
+                      startSec: { type: Type.NUMBER },
+                      endSec: { type: Type.NUMBER },
+                      expectedPitchMidi: { type: Type.INTEGER },
+                      confidence: { type: Type.NUMBER },
+                      reason: { type: Type.STRING },
+                    },
+                    required: ['tokenStart', 'tokenEnd', 'startSec', 'endSec'],
+                  },
+                },
+                fineSyllableMatches: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      tokenIndex: { type: Type.INTEGER },
+                      startSec: { type: Type.NUMBER },
+                      endSec: { type: Type.NUMBER },
+                      midi: { type: Type.INTEGER },
+                    },
+                    required: ['tokenIndex', 'startSec', 'endSec'],
+                  },
+                },
                 dropIndices: { type: Type.ARRAY, items: { type: Type.INTEGER } },
                 mergeWithNextIndices: { type: Type.ARRAY, items: { type: Type.INTEGER } },
                 splitTargets: {
@@ -373,15 +488,17 @@ ${JSON.stringify(compactNotes)}`;
             },
           },
         }),
-        18000,
-        'Gemini 음원·가사·조교 통합 분석'
+        28000
       );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      const parsed = JSON.parse(rawJson) as {
         detectedKey?: string;
         placementSummary?: string;
         lyricSyncSummary?: string;
         tuningSummary?: string;
+        heardPhrases?: Array<{ startSec: number; endSec: number; heardText: string; avgMidi?: number }>;
+        matchedPlacements?: MatchedPlacementSpan[];
+        fineSyllableMatches?: FineSyllableHit[];
         dropIndices?: number[];
         mergeWithNextIndices?: number[];
         splitTargets?: Array<{ index: number; parts: number }>;
@@ -399,8 +516,46 @@ ${JSON.stringify(compactNotes)}`;
       geminiPlacementSummary = parsed.placementSummary;
       geminiLyricSyncSummary = parsed.lyricSyncSummary;
       geminiTuningSummary = parsed.tuningSummary;
-      if (!effectiveHasLyrics && parsed.transcribedLyrics?.trim()) {
-        transcribedLyrics = parsed.transcribedLyrics.trim();
+
+      if (!effectiveHasLyrics) {
+        if (parsed.transcribedLyrics?.trim()) {
+          transcribedLyrics = parsed.transcribedLyrics.trim();
+        } else if (Array.isArray(parsed.heardPhrases) && parsed.heardPhrases.length > 0) {
+          transcribedLyrics = parsed.heardPhrases
+            .map((hp) => (hp.heardText || '').trim())
+            .filter(Boolean)
+            .join('\n');
+        }
+      }
+
+      if (Array.isArray(parsed.matchedPlacements)) {
+        matchedPlacements = parsed.matchedPlacements.filter(
+          (mp) =>
+            Number.isInteger(mp.tokenStart) &&
+            Number.isInteger(mp.tokenEnd) &&
+            mp.tokenStart >= 0 &&
+            mp.tokenEnd >= mp.tokenStart &&
+            mp.tokenEnd < preparedTokens.length &&
+            Number.isFinite(mp.startSec) &&
+            Number.isFinite(mp.endSec) &&
+            mp.startSec >= 0 &&
+            mp.endSec > mp.startSec + 0.08 &&
+            mp.endSec <= durationSec + 0.25
+        );
+      }
+
+      if (Array.isArray(parsed.fineSyllableMatches)) {
+        fineSyllableMatches = parsed.fineSyllableMatches.filter(
+          (fs) =>
+            Number.isInteger(fs.tokenIndex) &&
+            fs.tokenIndex >= 0 &&
+            fs.tokenIndex < preparedTokens.length &&
+            Number.isFinite(fs.startSec) &&
+            Number.isFinite(fs.endSec) &&
+            fs.startSec >= 0 &&
+            fs.endSec > fs.startSec + 0.07 &&
+            fs.endSec <= durationSec + 0.25
+        );
       }
 
       const dropSet = new Set(
@@ -424,7 +579,7 @@ ${JSON.stringify(compactNotes)}`;
           st.index < initialNotes.length &&
           Number.isInteger(st.parts) &&
           st.parts >= 2 &&
-          st.parts <= 8
+          st.parts <= 6
         ) {
           splitMap.set(st.index, st.parts);
         }
@@ -468,7 +623,7 @@ ${JSON.stringify(compactNotes)}`;
           base.frequencyHz = Number((440 * Math.pow(2, (fixedMidi - 69) / 12)).toFixed(2));
         }
 
-        if (
+        while (
           mergeSet.has(i) &&
           i + 1 < initialNotes.length &&
           !dropSet.has(i + 1) &&
@@ -489,7 +644,8 @@ ${JSON.stringify(compactNotes)}`;
 
         const splitParts = splitMap.get(i);
         const dur = base.endSec - base.startSec;
-        if (splitParts && splitParts >= 2 && dur >= 0.08 * splitParts) {
+        // Require at least 110ms per resulting split syllable so sustained notes never turn into tiny 40ms shreds
+        if (splitParts && splitParts >= 2 && dur >= 0.115 * splitParts) {
           const splitTimes = findAcousticSplitTimes(
             base.startSec,
             base.endSec,
@@ -504,8 +660,14 @@ ${JSON.stringify(compactNotes)}`;
           for (let p = 0; p < boundaries.length - 1; p++) {
             const sT = Number(boundaries[p].toFixed(4));
             const eT = Number(boundaries[p + 1].toFixed(4));
-            if (eT - sT < 0.04) continue;
+            if (eT - sT < 0.08) continue;
             const subId = p === 0 ? base.id : `${base.id}-ai${p + 1}`;
+            const subMidi = sampleVocalPitchAtTime(
+              (sT + eT) / 2,
+              pitchFrames,
+              pitchContour,
+              base.midi
+            );
             if (p === 0 && scoopSet.has(i)) scoopNoteIds.add(subId);
             if (p === boundaries.length - 2 && vibSet.has(i)) vibratoNoteIds.add(subId);
             if (p === boundaries.length - 2 && breathSet.has(i)) breathEndNoteIds.add(subId);
@@ -514,6 +676,8 @@ ${JSON.stringify(compactNotes)}`;
               id: subId,
               startSec: sT,
               endSec: eT,
+              midi: subMidi,
+              frequencyHz: Number((440 * Math.pow(2, (subMidi - 69) / 12)).toFixed(2)),
               originalStartSec: sT,
               originalEndSec: eT,
             });
@@ -534,7 +698,7 @@ ${JSON.stringify(compactNotes)}`;
             !Number.isFinite(an.endSec) ||
             an.startSec < 0 ||
             an.endSec > durationSec + 0.05 ||
-            an.endSec - an.startSec < 0.05
+            an.endSec - an.startSec < 0.095
           ) {
             continue;
           }
@@ -564,8 +728,9 @@ ${JSON.stringify(compactNotes)}`;
       if (working.length > 0) {
         refinedNotes = working;
       }
-    } catch {
-      // Fallback to DSP-only notes & deterministic joint alignment below
+    } catch (err) {
+      geminiErrorNote = err instanceof Error ? err.message : String(err);
+      console.warn('[Gemini:analyzeAudioPlacementWithGemini] fallback to DSP:', geminiErrorNote);
     }
   }
 
@@ -589,34 +754,65 @@ ${JSON.stringify(compactNotes)}`;
   let alignmentWarnings: AlignmentWarning[] | undefined;
   let jointAnalyzed = false;
   let addedLyricNotesCount = initialAddedFromEmpty;
+  let audioAnchoredCount = 0;
 
   if (preparedTokens.length > 0 && refinedNotes.length > 0) {
     const preAlignCount = refinedNotes.length;
-    const aligned = await alignLyricsToNotesWithSections({
-      notes: refinedNotes,
-      sections,
-      syllables: preparedTokens,
-      language: preferredLanguage,
-      aliasMode,
-      tuningStyle,
-      preserveManualEdits: false,
-      bpm,
-      durationSec,
-      pitchContour,
-      pitchFrames,
-      vocalFlux,
-      slurNoteIds: slurNoteIds.size > 0 ? Array.from(slurNoteIds) : undefined,
-      aiTuningHints,
-      autoAddLyricNotes,
-    });
-    refinedNotes = aligned.notes;
-    alignmentWarnings = aligned.warnings;
-    jointAnalyzed = true;
-    usedGemini = usedGemini || aligned.usedGemini;
-    addedLyricNotesCount = Math.max(
-      initialAddedFromEmpty,
-      aligned.addedNotesCount + Math.max(0, preAlignCount - baseCandidateCount)
-    );
+
+    if (matchedPlacements.length > 0 || fineSyllableMatches.length > 0) {
+      const anchored = await alignTokensByAudioPhoneticAndPitchAnchors({
+        notes: refinedNotes,
+        sections,
+        syllables: preparedTokens,
+        matchedPlacements,
+        fineSyllableMatches,
+        language: preferredLanguage,
+        aliasMode,
+        tuningStyle,
+        bpm,
+        durationSec,
+        pitchContour,
+        pitchFrames,
+        vocalFlux,
+        slurNoteIds,
+        aiTuningHints,
+        autoAddLyricNotes,
+      });
+      refinedNotes = anchored.notes;
+      alignmentWarnings = anchored.warnings;
+      audioAnchoredCount = anchored.matchedTokenCount;
+      jointAnalyzed = true;
+      addedLyricNotesCount = Math.max(
+        initialAddedFromEmpty,
+        anchored.addedNotesCount + Math.max(0, preAlignCount - baseCandidateCount)
+      );
+    } else {
+      const aligned = await alignLyricsToNotesWithSections({
+        notes: refinedNotes,
+        sections,
+        syllables: preparedTokens,
+        language: preferredLanguage,
+        aliasMode,
+        tuningStyle,
+        preserveManualEdits: false,
+        bpm,
+        durationSec,
+        pitchContour,
+        pitchFrames,
+        vocalFlux,
+        slurNoteIds: slurNoteIds.size > 0 ? Array.from(slurNoteIds) : undefined,
+        aiTuningHints,
+        autoAddLyricNotes,
+      });
+      refinedNotes = aligned.notes;
+      alignmentWarnings = aligned.warnings;
+      jointAnalyzed = true;
+      usedGemini = usedGemini || aligned.usedGemini;
+      addedLyricNotesCount = Math.max(
+        initialAddedFromEmpty,
+        aligned.addedNotesCount + Math.max(0, preAlignCount - baseCandidateCount)
+      );
+    }
   } else if (refinedNotes.length > 0) {
     refinedNotes = applyProfessionalNoteTuning(
       refinedNotes,
@@ -642,9 +838,13 @@ ${JSON.stringify(compactNotes)}`;
   const lyricCount = preparedTokens.length;
   const fallbackLyricSync =
     lyricCount > 0
-      ? `가사 ${lyricCount}음절에 맞춰 음원 멜로디 기반 총 ${refinedNotes.length}개 가사 음표를 배치했습니다.${
-          addedLyricNotesCount > 0 ? ` (노래 분석 중 가사 음표 ${addedLyricNotesCount}개 자동 추가)` : ''
-        }`
+      ? audioAnchoredCount > 0
+        ? `노래 속 실제 발음·음높이 대조를 통해 가사 ${lyricCount}음절 중 ${audioAnchoredCount}음절을 일치 구간에 배치했습니다.${
+            addedLyricNotesCount > 0 ? ` (가사 음표 ${addedLyricNotesCount}개 자동 보강)` : ''
+          }`
+        : `가사 ${lyricCount}음절에 맞춰 음원 멜로디 기반 총 ${refinedNotes.length}개 가사 음표를 배치했습니다.${
+            addedLyricNotesCount > 0 ? ` (노래 분석 중 가사 음표 ${addedLyricNotesCount}개 자동 추가)` : ''
+          }`
       : undefined;
   const fallbackTuningSummary = `${aliasMode} 표기·${tuningStyle} 조교 스타일 기준으로 음표 연결(Overlap ${ovlCount}개), S커브 피치 전환(${glideCount}개), 비브라토(${vbrCount}개)를 음원과 함께 자동 조교했습니다.`;
 
@@ -661,7 +861,9 @@ ${JSON.stringify(compactNotes)}`;
         geminiPlacementSummary ||
         `${detectedKey} 조성 기반 음역대 ${finalRange}, 평균 ${formatMidiName(
           finalAvg
-        )} 높이로 총 ${refinedNotes.length}개 음표가 리듬과 음정 변화에 맞춰 배치되었습니다.`,
+        )} 높이로 총 ${refinedNotes.length}개 음표가 리듬과 음정 변화에 맞춰 배치되었습니다.${
+          geminiErrorNote ? ' (AI 일시 지연으로 고정밀 DSP+음높이 분석이 적용되었습니다.)' : ''
+        }`,
       lyricSyncSummary: geminiLyricSyncSummary || fallbackLyricSync,
       tuningSummary: geminiTuningSummary || fallbackTuningSummary,
       addedLyricNotesCount: addedLyricNotesCount > 0 ? addedLyricNotesCount : undefined,
@@ -718,9 +920,11 @@ Lyrics lines:
 ${lines.map((l, idx) => `${idx}: ${l}`).join('\n')}`;
 
   try {
-    const response = await withTimeout(
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+    const { text: rawJson } = await generateGeminiContentWithRetry(
+      ai,
+      'Gemini 발음 변환',
+      (model) => ({
+        model,
         contents: prompt,
         config: {
           systemInstruction,
@@ -749,11 +953,9 @@ ${lines.map((l, idx) => `${idx}: ${l}`).join('\n')}`;
           },
         },
       }),
-      14000,
-      'Gemini 발음 변환'
+      15000
     );
 
-    const rawJson = (response.text ?? '{}').trim();
     const parsed = JSON.parse(rawJson) as {
       tokens?: Array<{
         text: string;
@@ -827,7 +1029,7 @@ function createSyntheticNote(
 ): UstNote {
   const clampedMidi = Math.max(36, Math.min(96, Math.round(midi)));
   const s = Number(Math.max(0, startSec).toFixed(4));
-  const e = Number(Math.max(s + 0.045, endSec).toFixed(4));
+  const e = Number(Math.max(s + 0.085, endSec).toFixed(4));
   return {
     id,
     startSec: s,
@@ -837,7 +1039,7 @@ function createSyntheticNote(
     pronunciation: 'la',
     alias: 'la',
     frequencyHz: Number((440 * Math.pow(2, (clampedMidi - 69) / 12)).toFixed(2)),
-    confidence: 0.72,
+    confidence: 0.74,
     sectionId,
     originalMidi: clampedMidi,
     originalStartSec: s,
@@ -879,15 +1081,15 @@ function synthesizeLyricNotesAcrossRanges(params: {
     vocalFlux,
     idPrefix,
   } = params;
-  if (count <= 0 || rangeEnd <= rangeStart + 0.05) return [];
+  if (count <= 0 || rangeEnd <= rangeStart + 0.08) return [];
 
   const windows = findActiveVocalWindowsInRange(rangeStart, rangeEnd, pitchFrames, vocalFlux);
-  const totalDur = windows.reduce((acc, w) => acc + Math.max(0.06, w.endSec - w.startSec), 0);
-  if (totalDur <= 0.05) return [];
+  const totalDur = windows.reduce((acc, w) => acc + Math.max(0.11, w.endSec - w.startSec), 0);
+  if (totalDur <= 0.08) return [];
 
   // Allocate syllable counts proportionally to active vocal window durations
   const allocations = windows.map((w) =>
-    Math.max(0, Math.floor((count * Math.max(0.06, w.endSec - w.startSec)) / totalDur))
+    Math.max(0, Math.floor((count * Math.max(0.11, w.endSec - w.startSec)) / totalDur))
   );
   let assigned = allocations.reduce((a, b) => a + b, 0);
   let winIdx = 0;
@@ -898,20 +1100,22 @@ function synthesizeLyricNotesAcrossRanges(params: {
   }
 
   const out: UstNote[] = [];
-  const stepUnit = Math.max(0.06, Math.min(0.28, 60 / Math.max(60, bpm) / 2));
+  // Natural eighth-note step scaled cleanly with BPM (140ms..460ms) so generated notes feel musical
+  const stepUnit = Math.max(0.14, Math.min(0.46, (60 / Math.max(55, bpm)) * 0.5));
 
   for (let wi = 0; wi < windows.length; wi++) {
     const win = windows[wi];
     const nCount = allocations[wi];
     if (nCount <= 0) continue;
 
-    const winSpan = Math.max(0.06 * nCount, win.endSec - win.startSec);
+    const winSpan = Math.max(0.11 * nCount, win.endSec - win.startSec);
     const naturalSpan = Math.min(winSpan, nCount * stepUnit * 1.15);
-    const durPerNote = Math.max(0.05, naturalSpan / nCount);
+    const durPerNote = Math.max(0.105, naturalSpan / nCount);
 
     for (let k = 0; k < nCount; k++) {
       const s = win.startSec + k * durPerNote;
-      const e = Math.min(rangeEnd, s + Math.max(0.05, durPerNote * 0.96));
+      const e = Math.min(rangeEnd, s + Math.max(0.105, durPerNote * 0.94));
+      if (e - s < 0.085) continue;
       const midT = (s + e) / 2;
       const midi = sampleVocalPitchAtTime(midT, pitchFrames, pitchContour, fallbackMidi);
       out.push(
@@ -929,8 +1133,8 @@ function synthesizeLyricNotesAcrossRanges(params: {
 }
 
 /**
- * Proportionally split long notes at acoustic valleys and add missing lyric notes
- * along detected vocal energy/F0 pitch when lyrics exceed detected notes.
+ * Proportionally split long sustained notes (>= 240ms) at acoustic valleys and add missing
+ * natural-length lyric notes along detected vocal energy/F0 pitch when lyrics exceed detected notes.
  */
 function expandNotesForExtraSyllables(params: {
   secNotes: UstNote[];
@@ -961,7 +1165,7 @@ function expandNotesForExtraSyllables(params: {
   const startLen = working.length;
   let safety = 0;
 
-  // Phase 1: Split sustained notes >= 105ms at acoustic flux/RMS valleys
+  // Phase 1: Split ONLY truly sustained notes >= 240ms at acoustic flux/RMS valleys (each half >= 115ms)
   while (working.length < targetCount && safety < 200) {
     safety++;
     let bestIdx = -1;
@@ -969,7 +1173,7 @@ function expandNotesForExtraSyllables(params: {
     for (let i = 0; i < working.length; i++) {
       if (preserveManualEdits && working[i].userModified) continue;
       const dur = working[i].endSec - working[i].startSec;
-      if (dur >= 0.105 && dur > bestDur) {
+      if (dur >= 0.24 && dur > bestDur) {
         bestDur = dur;
         bestIdx = i;
       }
@@ -987,7 +1191,13 @@ function expandNotesForExtraSyllables(params: {
       vocalFlux?.frameRate,
       pitchContour
     );
-    const mid = splits[0] ?? Number(((target.startSec + target.endSec) / 2).toFixed(4));
+    const rawMid = splits[0] ?? Number(((target.startSec + target.endSec) / 2).toFixed(4));
+    const minHalf = 0.11;
+    const mid = Number(
+      Math.max(target.startSec + minHalf, Math.min(target.endSec - minHalf, rawMid)).toFixed(4)
+    );
+    if (mid <= target.startSec + 0.085 || target.endSec - mid <= 0.085) break;
+
     const leftMidi = sampleVocalPitchAtTime(
       (target.startSec + mid) / 2,
       pitchFrames,
@@ -1000,35 +1210,41 @@ function expandNotesForExtraSyllables(params: {
       pitchContour,
       target.midi
     );
-    const left: UstNote = { ...target, endSec: mid, midi: leftMidi };
+    const left: UstNote = {
+      ...target,
+      endSec: mid,
+      midi: leftMidi,
+      frequencyHz: Number((440 * Math.pow(2, (leftMidi - 69) / 12)).toFixed(2)),
+    };
     const right: UstNote = {
       ...target,
       id: `${target.id}-sub${safety}`,
       startSec: mid,
       midi: rightMidi,
+      frequencyHz: Number((440 * Math.pow(2, (rightMidi - 69) / 12)).toFixed(2)),
     };
     working.splice(bestIdx, 1, left, right);
   }
 
-  // Phase 2: When lyric syllables still exceed notes, add lyric notes into vocal gaps or trailing vocal space
+  // Phase 2: Add natural-length (>= 120ms) lyric notes into open vocal gaps or trailing vocal space
   if (autoAddLyricNotes && working.length < targetCount) {
-    const stepSec = Math.max(0.08, Math.min(0.24, 60 / Math.max(60, bpm) / 2));
+    const stepSec = Math.max(0.14, Math.min(0.42, (60 / Math.max(55, bpm)) * 0.5));
 
-    // 2a) Fill internal gaps >= 0.16s between consecutive notes first
+    // 2a) Fill internal gaps >= 0.18s between consecutive notes first
     for (let i = 0; i < working.length - 1 && working.length < targetCount; i++) {
-      const gapStart = working[i].endSec + 0.01;
-      const gapEnd = working[i + 1].startSec - 0.01;
+      const gapStart = working[i].endSec + 0.015;
+      const gapEnd = working[i + 1].startSec - 0.015;
       const gapDur = gapEnd - gapStart;
-      if (gapDur < 0.15) continue;
+      if (gapDur < 0.18) continue;
 
       const missing = targetCount - working.length;
-      const fitCount = Math.min(missing, Math.max(1, Math.floor(gapDur / Math.min(stepSec, 0.14))));
-      const durPer = Math.max(0.06, Math.min(stepSec, gapDur / fitCount));
+      const fitCount = Math.min(missing, Math.max(1, Math.floor(gapDur / Math.min(stepSec, 0.2))));
+      const durPer = Math.max(0.12, Math.min(stepSec, gapDur / fitCount));
       const inserted: UstNote[] = [];
       for (let k = 0; k < fitCount; k++) {
         const s = gapStart + k * durPer;
         const e = Math.min(gapEnd, s + durPer * 0.94);
-        if (e - s < 0.05) break;
+        if (e - s < 0.11) break;
         const midi = sampleVocalPitchAtTime(
           (s + e) / 2,
           pitchFrames,
@@ -1051,22 +1267,22 @@ function expandNotesForExtraSyllables(params: {
       }
     }
 
-    // 2b) Append rhythmic lyric notes right after the last note up to maxEndSec
+    // 2b) Append rhythmic natural-length lyric notes right after the last note up to maxEndSec
     if (working.length < targetCount && working.length > 0) {
       const last = working[working.length - 1];
       const limitEnd =
-        maxEndSec !== undefined && maxEndSec > last.endSec + 0.08
+        maxEndSec !== undefined && maxEndSec > last.endSec + 0.14
           ? maxEndSec
           : last.endSec + (targetCount - working.length) * stepSec;
-      const avail = Math.max(0, limitEnd - last.endSec - 0.01);
+      const avail = Math.max(0, limitEnd - last.endSec - 0.015);
       const missing = targetCount - working.length;
-      if (avail >= 0.08) {
-        const durPer = Math.max(0.06, Math.min(stepSec, avail / missing));
-        const maxAppend = Math.min(missing, Math.floor(avail / 0.06));
+      if (avail >= 0.13) {
+        const durPer = Math.max(0.12, Math.min(stepSec, avail / missing));
+        const maxAppend = Math.min(missing, Math.floor(avail / 0.12));
         for (let k = 0; k < maxAppend; k++) {
-          const s = last.endSec + 0.01 + k * durPer;
+          const s = last.endSec + 0.015 + k * durPer;
           const e = Math.min(limitEnd, s + durPer * 0.94);
-          if (e - s < 0.048) break;
+          if (e - s < 0.11) break;
           const midi = sampleVocalPitchAtTime(
             (s + e) / 2,
             pitchFrames,
@@ -1084,31 +1300,6 @@ function expandNotesForExtraSyllables(params: {
           );
         }
       }
-    }
-
-    // 2c) Final tight subdivision pass if syllables still remain within a compact boundary
-    let tightSafety = 0;
-    while (working.length < targetCount && tightSafety < 120) {
-      tightSafety++;
-      let bestIdx = -1;
-      let bestDur = 0;
-      for (let i = 0; i < working.length; i++) {
-        if (preserveManualEdits && working[i].userModified) continue;
-        const dur = working[i].endSec - working[i].startSec;
-        if (dur >= 0.072 && dur > bestDur) {
-          bestDur = dur;
-          bestIdx = i;
-        }
-      }
-      if (bestIdx < 0) break;
-      const target = working[bestIdx];
-      const mid = Number(((target.startSec + target.endSec) / 2).toFixed(4));
-      working.splice(
-        bestIdx,
-        1,
-        { ...target, endSec: mid },
-        { ...target, id: `${target.id}-fit${tightSafety}`, startSec: mid }
-      );
     }
   }
 
@@ -1277,6 +1468,338 @@ function assignTokensToChunkNotes(params: {
     }
   }
   return { notes: out, addedCount };
+}
+
+/**
+ * Places 1-character lyric tokens directly onto audio regions where Gemini matched
+ * both sung phonetic sound and melodic pitch contour, preserving natural note durations.
+ */
+async function alignTokensByAudioPhoneticAndPitchAnchors(params: {
+  notes: UstNote[];
+  sections: MusicSection[];
+  syllables: LyricSyllableToken[];
+  matchedPlacements: Array<{
+    tokenStart: number;
+    tokenEnd: number;
+    startSec: number;
+    endSec: number;
+    expectedPitchMidi?: number;
+    confidence?: number;
+    reason?: string;
+  }>;
+  fineSyllableMatches: Array<{
+    tokenIndex: number;
+    startSec: number;
+    endSec: number;
+    midi?: number;
+  }>;
+  language: LyricLanguage;
+  aliasMode: AliasMode;
+  tuningStyle: TuningStyle;
+  bpm: number;
+  durationSec: number;
+  pitchContour?: PitchContourPoint[];
+  pitchFrames?: PitchFrame[];
+  vocalFlux?: { flux: Float32Array; rms: Float32Array; frameRate: number };
+  slurNoteIds: Set<string>;
+  aiTuningHints: AiTuningHints;
+  autoAddLyricNotes: boolean;
+}): Promise<{
+  notes: UstNote[];
+  warnings: AlignmentWarning[];
+  addedNotesCount: number;
+  matchedTokenCount: number;
+}> {
+  const {
+    notes,
+    sections,
+    syllables,
+    matchedPlacements,
+    fineSyllableMatches,
+    language,
+    aliasMode,
+    tuningStyle,
+    bpm,
+    durationSec,
+    pitchContour,
+    pitchFrames,
+    vocalFlux,
+    slurNoteIds,
+    aiTuningHints,
+    autoAddLyricNotes,
+  } = params;
+
+  const warnings: AlignmentWarning[] = [];
+  const sortedSections = [...sections].sort((a, b) => a.startSec - b.startSec);
+  const sortedNotes = [...notes].sort((a, b) => a.startSec - b.startSec);
+
+  const fineMap = new Map<number, { startSec: number; endSec: number; midi?: number }>();
+  for (const fs of fineSyllableMatches) {
+    if (!fineMap.has(fs.tokenIndex)) {
+      fineMap.set(fs.tokenIndex, {
+        startSec: fs.startSec,
+        endSec: fs.endSec,
+        midi: fs.midi,
+      });
+    }
+  }
+
+  // Synthesize contiguous placement anchors if Gemini only provided fineSyllableMatches
+  const rawAnchors = [...matchedPlacements];
+  if (rawAnchors.length === 0 && fineSyllableMatches.length > 0) {
+    const sortedFine = [...fineSyllableMatches].sort((a, b) => a.tokenIndex - b.tokenIndex);
+    let blockStart = sortedFine[0];
+    let prev = sortedFine[0];
+    for (let i = 1; i < sortedFine.length; i++) {
+      const cur = sortedFine[i];
+      if (cur.tokenIndex === prev.tokenIndex + 1 && cur.startSec - prev.endSec <= 0.8) {
+        prev = cur;
+      } else {
+        rawAnchors.push({
+          tokenStart: blockStart.tokenIndex,
+          tokenEnd: prev.tokenIndex,
+          startSec: blockStart.startSec,
+          endSec: prev.endSec,
+          expectedPitchMidi: blockStart.midi,
+        });
+        blockStart = cur;
+        prev = cur;
+      }
+    }
+    rawAnchors.push({
+      tokenStart: blockStart.tokenIndex,
+      tokenEnd: prev.tokenIndex,
+      startSec: blockStart.startSec,
+      endSec: prev.endSec,
+      expectedPitchMidi: blockStart.midi,
+    });
+  }
+
+  // Clean non-overlapping monotonic anchors sorted by tokenStart
+  const anchors: typeof rawAnchors = [];
+  for (const a of [...rawAnchors].sort((x, y) => x.tokenStart - y.tokenStart)) {
+    const prev = anchors[anchors.length - 1];
+    if (prev && (a.tokenStart <= prev.tokenEnd || a.startSec < prev.endSec - 0.12)) {
+      if ((a.confidence ?? 0.6) > (prev.confidence ?? 0.6)) {
+        anchors[anchors.length - 1] = a;
+      }
+      continue;
+    }
+    anchors.push(a);
+  }
+
+  const claimedNoteIds = new Set<string>();
+  const placedNotes: UstNote[] = [];
+  const placedTokenIndices = new Set<number>();
+  let totalAddedNotesCount = 0;
+
+  const findSectionAt = (t: number) =>
+    sortedSections.find((s) => t >= s.startSec - 0.02 && t < s.endSec + 0.02);
+
+  for (let ai = 0; ai < anchors.length; ai++) {
+    const anchor = anchors[ai];
+    const spanTokens = syllables.slice(anchor.tokenStart, anchor.tokenEnd + 1);
+    if (spanTokens.length === 0) continue;
+
+    // Gather unclaimed notes inside [anchor.startSec - 0.10, anchor.endSec + 0.10]
+    let spanNotes = sortedNotes.filter((n) => {
+      if (claimedNoteIds.has(n.id)) return false;
+      const mid = (n.startSec + n.endSec) / 2;
+      return mid >= anchor.startSec - 0.1 && mid <= anchor.endSec + 0.1;
+    });
+
+    // Check if pitch deviates by ~1 octave vs expectedPitchMidi + F0
+    const refineNoteMidiWithF0 = (n: UstNote, expectedMidi?: number): UstNote => {
+      const midT = (n.startSec + n.endSec) / 2;
+      const f0Midi = sampleVocalPitchAtTime(midT, pitchFrames, pitchContour, n.midi);
+      let targetMidi = f0Midi;
+      if (expectedMidi && Number.isFinite(expectedMidi)) {
+        const exp = Math.max(36, Math.min(96, Math.round(expectedMidi)));
+        // If F0 is weak/low confidence or octave-flipped vs Gemini's heard pitch, align smoothly
+        if ((n.confidence ?? 0.6) < 0.45 && Math.abs(f0Midi - exp) >= 5) {
+          targetMidi = exp;
+        } else if (Math.abs(Math.abs(f0Midi - exp) - 12) <= 2) {
+          targetMidi = exp;
+        }
+      }
+      return {
+        ...n,
+        midi: targetMidi,
+        frequencyHz: Number((440 * Math.pow(2, (targetMidi - 69) / 12)).toFixed(2)),
+      };
+    };
+
+    const fineHitsInSpan = spanTokens
+      .map((_, k) => ({ tokenIdx: anchor.tokenStart + k, hit: fineMap.get(anchor.tokenStart + k) }))
+      .filter((x): x is { tokenIdx: number; hit: { startSec: number; endSec: number; midi?: number } } =>
+        Boolean(x.hit)
+      );
+
+    if (spanNotes.length === 0 && autoAddLyricNotes) {
+      const sec = findSectionAt((anchor.startSec + anchor.endSec) / 2);
+      const fallbackMidi = anchor.expectedPitchMidi
+        ? Math.max(36, Math.min(96, Math.round(anchor.expectedPitchMidi)))
+        : sampleVocalPitchAtTime((anchor.startSec + anchor.endSec) / 2, pitchFrames, pitchContour, 60);
+
+      if (fineHitsInSpan.length >= Math.ceil(spanTokens.length * 0.6)) {
+        spanNotes = fineHitsInSpan.map((fh, idx) => {
+          const s = fh.hit.startSec;
+          const e = Math.max(s + 0.11, fh.hit.endSec);
+          const midi = sampleVocalPitchAtTime(
+            (s + e) / 2,
+            pitchFrames,
+            pitchContour,
+            fh.hit.midi ?? fallbackMidi
+          );
+          return createSyntheticNote(
+            `ai-match-${ai}-${idx}-${Math.round(s * 1000)}`,
+            s,
+            e,
+            midi,
+            sec?.id
+          );
+        });
+      } else {
+        spanNotes = synthesizeLyricNotesAcrossRanges({
+          rangeStart: anchor.startSec,
+          rangeEnd: anchor.endSec,
+          count: spanTokens.length,
+          bpm,
+          fallbackMidi,
+          sectionId: sec?.id,
+          pitchFrames,
+          pitchContour,
+          vocalFlux,
+          idPrefix: `ai-anchor-${ai}`,
+        });
+      }
+      totalAddedNotesCount += spanNotes.length;
+    } else {
+      // Mark claimed original notes before potential expansion
+      for (const n of spanNotes) claimedNoteIds.add(n.id);
+
+      spanNotes = spanNotes.map((n) => refineNoteMidiWithF0(n, anchor.expectedPitchMidi));
+
+      if (spanNotes.length < spanTokens.length) {
+        const exp = expandNotesForExtraSyllables({
+          secNotes: spanNotes,
+          targetCount: spanTokens.length,
+          preserveManualEdits: false,
+          bpm,
+          maxEndSec: anchor.endSec,
+          sectionId: spanNotes[0]?.sectionId,
+          autoAddLyricNotes,
+          pitchFrames,
+          vocalFlux,
+          pitchContour,
+        });
+        spanNotes = exp.notes;
+        totalAddedNotesCount += exp.addedCount;
+      }
+    }
+
+    for (const n of spanNotes) claimedNoteIds.add(n.id);
+
+    const assigned = assignTokensToChunkNotes({
+      chunkNotes: spanNotes,
+      chunkTokens: spanTokens,
+      language,
+      aliasMode,
+      preserveManualEdits: false,
+      slurSet: slurNoteIds,
+      bpm,
+      maxEndSec: anchor.endSec,
+      sectionId: spanNotes[0]?.sectionId,
+      autoAddLyricNotes: false,
+      pitchFrames,
+      vocalFlux,
+      pitchContour,
+    });
+
+    // Apply per-syllable MIDI pitch check if fineHits exist
+    for (let k = 0; k < assigned.notes.length && k < spanTokens.length; k++) {
+      const tokIdx = anchor.tokenStart + k;
+      placedTokenIndices.add(tokIdx);
+      const fine = fineMap.get(tokIdx);
+      if (fine?.midi && Math.abs(Math.abs(assigned.notes[k].midi - fine.midi) - 12) <= 2) {
+        const m = Math.max(36, Math.min(96, Math.round(fine.midi)));
+        assigned.notes[k].midi = m;
+        assigned.notes[k].frequencyHz = Number((440 * Math.pow(2, (m - 69) / 12)).toFixed(2));
+      }
+    }
+
+    placedNotes.push(...assigned.notes);
+  }
+
+  // Handle unanchored notes + any remaining unplaced syllables cleanly:
+  // Any gap tokens strictly BETWEEN two matched anchors go ONLY between those timestamps;
+  // Trailing/leading unplaced tokens go into adjacent unclaimed vocal notes if any remain;
+  // Notes outside matched spans when ALL user tokens are placed keep clean instrumental/adlib 'la'.
+  const remainingNotes = sortedNotes.filter((n) => !claimedNoteIds.has(n.id));
+  const unplacedTokens = syllables.filter((_, idx) => !placedTokenIndices.has(idx));
+
+  if (unplacedTokens.length > 0 && remainingNotes.length > 0) {
+    const gapFallback = await alignLyricsToNotesWithSections({
+      notes: remainingNotes,
+      sections,
+      syllables: unplacedTokens,
+      language,
+      aliasMode,
+      tuningStyle,
+      preserveManualEdits: false,
+      bpm,
+      durationSec,
+      pitchContour,
+      pitchFrames,
+      vocalFlux,
+      slurNoteIds: Array.from(slurNoteIds),
+      aiTuningHints,
+      autoAddLyricNotes,
+    });
+    placedNotes.push(...gapFallback.notes);
+    warnings.push(...gapFallback.warnings);
+    totalAddedNotesCount += gapFallback.addedNotesCount;
+  } else {
+    for (const rn of remainingNotes) {
+      const mid = (rn.startSec + rn.endSec) / 2;
+      const sec = findSectionAt(mid);
+      if (!sec || sec.allowVocals) {
+        placedNotes.push({ ...rn, sectionId: sec?.id });
+      }
+    }
+  }
+
+  // Resolve any boundary overlaps without crushing note durations
+  placedNotes.sort((a, b) => a.startSec - b.startSec);
+  for (let i = 0; i < placedNotes.length - 1; i++) {
+    const cur = placedNotes[i];
+    const nxt = placedNotes[i + 1];
+    if (cur.endSec > nxt.startSec) {
+      if (nxt.startSec - cur.startSec >= 0.09) {
+        cur.endSec = Number(nxt.startSec.toFixed(4));
+      } else {
+        nxt.startSec = Number(cur.endSec.toFixed(4));
+        if (nxt.endSec <= nxt.startSec + 0.08) {
+          nxt.endSec = Number((nxt.startSec + 0.09).toFixed(4));
+        }
+      }
+    }
+  }
+
+  const tuned = applyProfessionalNoteTuning(
+    placedNotes,
+    aliasMode,
+    tuningStyle,
+    false,
+    aiTuningHints
+  );
+
+  return {
+    notes: tuned,
+    warnings,
+    addedNotesCount: totalAddedNotesCount,
+    matchedTokenCount: placedTokenIndices.size,
+  };
 }
 
 export async function alignLyricsToNotesWithSections(params: {
@@ -1577,10 +2100,12 @@ export async function alignLyricsToNotesWithSections(params: {
         };
       });
 
-      const res = await withTimeout(
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: `Language: ${LANGUAGE_LABELS[language]}. Jointly consider the melody notes (MIDI pitch, ms duration, gap to next note, ${bpm} BPM) and lyric syllables/line breaks. Return splitNoteIndices (long sustained notes that hold multiple sung syllables when syllables > notes) and slurNoteIndices (ornamental/passing/held notes that extend a vowel as '-' when notes > syllables).`,
+      const { text: rawJson } = await generateGeminiContentWithRetry(
+        ai,
+        'Gemini 노래·가사 배치 검토',
+        (model) => ({
+          model,
+          contents: `Language: ${LANGUAGE_LABELS[language]}. Jointly consider the melody notes (MIDI pitch, ms duration, gap to next note, ${bpm} BPM) and lyric syllables/line breaks. Return splitNoteIndices (long sustained notes >= 240ms that hold multiple sung syllables when syllables > notes) and slurNoteIndices (ornamental/passing/held notes that extend a vowel as '-' when notes > syllables).`,
           config: {
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: 'application/json',
@@ -1604,11 +2129,10 @@ export async function alignLyricsToNotesWithSections(params: {
             systemInstruction: `Joint song + lyrics alignment data: ${JSON.stringify(summary)}`,
           },
         }),
-        14000,
-        'Gemini 노래·가사 배치 검토'
+        16000
       );
 
-      const parsed = JSON.parse((res.text ?? '{}').trim()) as {
+      const parsed = JSON.parse(rawJson) as {
         suggestions?: Array<{
           sectionId: string;
           splitNoteIndices?: number[];
@@ -1631,7 +2155,7 @@ export async function alignLyricsToNotesWithSections(params: {
             }
           }
 
-          if (st.length > sn.length && sug.splitNoteIndices && sug.splitNoteIndices.length > 0) {
+            if (st.length > sn.length && sug.splitNoteIndices && sug.splitNoteIndices.length > 0) {
             const needed = st.length - sn.length;
             let splitsDone = 0;
             const expanded: UstNote[] = [];
@@ -1642,7 +2166,7 @@ export async function alignLyricsToNotesWithSections(params: {
                 splitsDone < needed &&
                 !(preserveManualEdits && n.userModified) &&
                 sug.splitNoteIndices.includes(i) &&
-                dur >= 0.18
+                dur >= 0.24
               ) {
                 const splits = findAcousticSplitTimes(
                   n.startSec,
@@ -1654,7 +2178,10 @@ export async function alignLyricsToNotesWithSections(params: {
                   vocalFlux?.frameRate,
                   pitchContour
                 );
-                const mid = splits[0] ?? Number(((n.startSec + n.endSec) / 2).toFixed(4));
+                const rawMid = splits[0] ?? Number(((n.startSec + n.endSec) / 2).toFixed(4));
+                const mid = Number(
+                  Math.max(n.startSec + 0.11, Math.min(n.endSec - 0.11, rawMid)).toFixed(4)
+                );
                 expanded.push({ ...n, endSec: mid });
                 expanded.push({ ...n, id: `${n.id}-sp`, startSec: mid });
                 splitsDone++;
@@ -1666,8 +2193,8 @@ export async function alignLyricsToNotesWithSections(params: {
           }
         }
       }
-    } catch {
-      // Non-fatal fallback
+    } catch (err) {
+      console.warn('[Gemini:alignLyricsToNotesWithSections] non-fatal fallback:', err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -2026,9 +2553,11 @@ export async function auditAndCorrectTuning(params: {
 
   if (applyAutoFix && ai && errorNotes.length > 0) {
     try {
-      const resp = await withTimeout(
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+      const { text: rawJson } = await generateGeminiContentWithRetry(
+        ai,
+        'Gemini 발음 오류 보정',
+        (model) => ({
+          model,
           contents: `Convert these untranslated singing syllables for ${LANGUAGE_LABELS[language]} into UTAU ${aliasMode} pronunciation & alias:\n${errorNotes
             .map((n) => `${n.id}: ${n.lyric}`)
             .join('\n')}`,
@@ -2054,10 +2583,9 @@ export async function auditAndCorrectTuning(params: {
             },
           },
         }),
-        14000,
-        'Gemini 발음 오류 보정'
+        15000
       );
-      const parsed = JSON.parse((resp.text ?? '{}').trim()) as {
+      const parsed = JSON.parse(rawJson) as {
         fixed?: Array<{ id: string; pronunciation: string; alias: string }>;
       };
       if (parsed.fixed) {
@@ -2074,8 +2602,8 @@ export async function auditAndCorrectTuning(params: {
           }
         }
       }
-    } catch {
-      // ignore non-fatal Gemini error
+    } catch (err) {
+      console.warn('[Gemini:auditAndCorrectTuning] non-fatal error:', err instanceof Error ? err.message : String(err));
     }
   }
 

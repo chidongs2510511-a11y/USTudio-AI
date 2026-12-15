@@ -70,20 +70,13 @@ interface LeftSidebarProps {
   onClearVoicebank: () => void;
 }
 
-const LANGUAGE_OPTIONS: Array<{ value: LyricLanguage; label: string }> = [
-  { value: 'ko', label: '한국어 (Korean)' },
-  { value: 'ja', label: '일본어 (日本語)' },
-  { value: 'en', label: '영어 (English)' },
-  { value: 'zh-CN', label: '중국어 간체 (简体中文)' },
-  { value: 'zh-TW', label: '중국어 번체 (繁體中文)' },
-  { value: 'es', label: '스페인어 (Español)' },
-];
-
-const TUNING_STYLE_OPTIONS: Array<{ value: TuningStyle; label: string; desc: string }> = [
-  { value: 'pro', label: '전문가 조교', desc: '발음·타이밍·프레이즈·피치곡선·비브라토 종합 보정' },
-  { value: 'natural', label: '자연스러운 조교', desc: '발음 연결과 부드러운 타이밍 중심' },
-  { value: 'detailed', label: '섬세한 조교', desc: '자음/모음 PreUtterance·Overlap 미세 조정' },
-  { value: 'accurate', label: '정확한 조교', desc: '원곡 멜로디와 리듬을 최대한 그대로 유지' },
+const LANGUAGE_OPTIONS: Array<{ value: LyricLanguage; key: 'langKo' | 'langJa' | 'langEn' | 'langZhCn' | 'langZhTw' | 'langEs'; native: string }> = [
+  { value: 'ko', key: 'langKo', native: '한국어' },
+  { value: 'ja', key: 'langJa', native: '日本語' },
+  { value: 'en', key: 'langEn', native: 'English' },
+  { value: 'zh-CN', key: 'langZhCn', native: '简体中文' },
+  { value: 'zh-TW', key: 'langZhTw', native: '繁體中文' },
+  { value: 'es', key: 'langEs', native: 'Español' },
 ];
 
 const QUICK_TAGS = [
@@ -416,7 +409,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             >
               {LANGUAGE_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
-                  {opt.label}
+                  {t(opt.key)} ({opt.native})
                 </option>
               ))}
             </select>

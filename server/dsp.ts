@@ -960,22 +960,18 @@ export function segmentF0ToNotes(
   fluxFrameRate: number,
   bpm: number,
   settings: AnalysisSettings,
-  hasLyrics = false
+  _hasLyrics = false
 ): UstNote[] {
   if (frames.length === 0) return [];
 
   const frameDt = frames.length > 1 ? frames[1].timeSec - frames[0].timeSec : 0.0232;
-  const adaptiveLyricMode = hasLyrics || settings.autoAddLyricNotes !== false;
-  const effectiveMinMs = adaptiveLyricMode
-    ? Math.min(settings.minNoteDurationMs || 52, 52)
-    : settings.minNoteDurationMs || 85;
-  const minFrames = adaptiveLyricMode
-    ? 2
-    : Math.max(2, Math.round(effectiveMinMs / 1000 / frameDt));
+  // Respect minimum vocal syllable duration (>= 85ms) so sustained vowels aren't shattered into tiny 50ms blips
+  const effectiveMinMs = Math.max(85, settings.minNoteDurationMs || 105);
+  const minFrames = Math.max(3, Math.round(effectiveMinMs / 1000 / frameDt));
 
   // Precompute flux peaks
   const fluxMean = flux.reduce((acc, v) => acc + v, 0) / Math.max(1, flux.length);
-  const fluxPeakThreshold = fluxMean * (2.6 - settings.sensitivity * 0.9);
+  const fluxPeakThreshold = fluxMean * (2.8 - settings.sensitivity * 0.85);
 
   interface RawSeg {
     startIdx: number;
@@ -999,7 +995,8 @@ export function segmentF0ToNotes(
       unvoicedGap++;
       pendingShiftFrames = 0;
       pendingShiftDir = 0;
-      if (current && unvoicedGap >= 2) {
+      // Allow up to ~70ms brief unvoiced consonant dip inside a held syllable
+      if (current && unvoicedGap >= 3) {
         segments.push(current);
         current = null;
       }
@@ -1011,7 +1008,7 @@ export function segmentF0ToNotes(
     const isStrongOnset =
       fluxIdx > 1 &&
       fluxIdx < flux.length - 1 &&
-      flux[fluxIdx] > fluxPeakThreshold &&
+      flux[fluxIdx] > fluxPeakThreshold * 1.25 &&
       flux[fluxIdx] >= flux[fluxIdx - 1] &&
       flux[fluxIdx] >= flux[fluxIdx + 1];
 
@@ -1030,30 +1027,32 @@ export function segmentF0ToNotes(
       continue;
     }
 
-    // Track RMS valley for repeated-note syllable re-articulation
+    // Track RMS valley for genuine repeated-note syllable re-articulation (ignore subtle vibrato tremolo)
     if (f.rms > current.peakRms) current.peakRms = f.rms;
     if (f.rms < current.minRms) {
       current.minRms = f.rms;
-      if (current.minRms < current.peakRms * 0.56) {
+      if (current.minRms < current.peakRms * 0.40) {
         current.hadDip = true;
       }
     }
+    const segLen = i - current.startIdx;
+    const segDurSec = segLen * frameDt;
     const isRmsRebound =
       current.hadDip &&
-      f.rms > current.minRms * 1.65 &&
-      i - current.startIdx >= minFrames;
+      f.rms > current.minRms * 2.0 &&
+      segLen >= minFrames &&
+      segDurSec >= 0.20;
 
     // Running median MIDI of current segment
     const sortedM = [...current.midis].sort((a, b) => a - b);
     const curMidi = sortedM[Math.floor(sortedM.length / 2)];
     const delta = f.midi - curMidi;
     const pitchDiff = Math.abs(delta);
-    const segLen = i - current.startIdx;
 
     // Vibrato-tolerant pitch change detection:
-    // Large leaps (>=0.92 semi) split immediately; moderate shifts (>=0.56 semi) split if sustained >=2 frames in same direction
+    // Natural vocal vibrato swings +-0.6..1.0 semitones over ~80ms, so only split on true melodic steps
     const shiftDir = delta >= 0 ? 1 : -1;
-    if (pitchDiff >= 0.56) {
+    if (pitchDiff >= 0.72) {
       if (shiftDir === pendingShiftDir) {
         pendingShiftFrames++;
       } else {
@@ -1066,10 +1065,14 @@ export function segmentF0ToNotes(
     }
 
     const isPitchSplit =
-      pitchDiff >= 0.92 ||
-      (pitchDiff >= 0.56 && pendingShiftFrames >= 2);
+      (pitchDiff >= 1.45 && segLen >= 2) ||
+      (pitchDiff >= 0.88 && pendingShiftFrames >= 3) ||
+      (pitchDiff >= 0.72 && pendingShiftFrames >= 4);
     const isArticulatedOnset =
-      (isStrongOnset && segLen >= minFrames && (pitchDiff >= 0.32 || segLen * frameDt >= 0.14)) ||
+      (isStrongOnset &&
+        segLen >= Math.max(minFrames, 4) &&
+        segDurSec >= 0.14 &&
+        (pitchDiff >= 0.40 || f.rms > current.minRms * 1.35)) ||
       isRmsRebound;
 
     if (isPitchSplit || isArticulatedOnset) {
@@ -1095,22 +1098,26 @@ export function segmentF0ToNotes(
     segments.push(current);
   }
 
-  // Merge micro-gaps (<= 68ms) between adjacent segments of the same rounded MIDI pitch
+  // Merge short gaps (<= 85ms) between adjacent segments on same or +-1 semitone pitch plateau
   const bridgedSegments: RawSeg[] = [];
   for (const seg of segments) {
     const len = seg.endIdx - seg.startIdx + 1;
-    if (len < Math.max(2, Math.floor(minFrames * 0.75))) continue;
+    if (len < Math.max(2, Math.floor(minFrames * 0.7))) continue;
 
     if (bridgedSegments.length > 0) {
       const prev = bridgedSegments[bridgedSegments.length - 1];
-      const gapSec =
-        frames[seg.startIdx].timeSec - frames[prev.endIdx].timeSec - frameDt;
+      const gapSec = frames[seg.startIdx].timeSec - frames[prev.endIdx].timeSec - frameDt;
       const prevM = [...prev.midis].sort((a, b) => a - b)[Math.floor(prev.midis.length / 2)];
       const curM = [...seg.midis].sort((a, b) => a - b)[Math.floor(seg.midis.length / 2)];
-      if (gapSec <= 0.068 && Math.round(prevM) === Math.round(curM)) {
+      const prevLen = prev.endIdx - prev.startIdx + 1;
+      const samePitch = Math.round(prevM) === Math.round(curM);
+      const microWobbleJoin =
+        Math.abs(prevM - curM) <= 1.15 && (len < minFrames + 1 || prevLen < minFrames + 1);
+      if (gapSec <= 0.085 && (samePitch || microWobbleJoin)) {
         prev.endIdx = seg.endIdx;
         prev.midis.push(...seg.midis);
         prev.confs.push(...seg.confs);
+        prev.peakRms = Math.max(prev.peakRms, seg.peakRms);
         continue;
       }
     }
@@ -1125,7 +1132,7 @@ export function segmentF0ToNotes(
     });
   }
 
-  const notes: UstNote[] = [];
+  let notes: UstNote[] = [];
   const stepSec =
     settings.quantizeGrid === '1/32'
       ? 60 / bpm / 8
@@ -1137,8 +1144,8 @@ export function segmentF0ToNotes(
       ? 60 / bpm
       : 0.08;
 
-  const minAllowedDur = Math.max(0.045, effectiveMinMs / 1000);
-  const minConfGate = Math.max(0.24, 0.42 - settings.sensitivity * 0.16);
+  const minAllowedDur = Math.max(0.085, effectiveMinMs / 1000);
+  const minConfGate = Math.max(0.28, 0.44 - settings.sensitivity * 0.16);
 
   for (let idx = 0; idx < bridgedSegments.length; idx++) {
     const seg = bridgedSegments[idx];
@@ -1158,37 +1165,32 @@ export function segmentF0ToNotes(
     let endSec = rawEnd;
 
     if (settings.quantizeGrid !== 'none') {
-      const fineStep = rawDur < stepSec * 1.15 ? stepSec * 0.5 : stepSec;
       startSec = Math.round(rawStart / stepSec) * stepSec;
-      if (rawDur < stepSec * 1.1) {
-        // Preserve crisp short note articulation instead of stretching to a full grid block
-        const crispDur = Math.max(minAllowedDur, Math.round(rawDur / fineStep) * fineStep || rawDur);
-        endSec = startSec + Math.min(stepSec * 1.05, crispDur);
-      } else {
-        // Preserve full sustained note length cleanly
-        endSec = quantizeTime(rawEnd, bpm, settings.quantizeGrid);
-        if (endSec - startSec < rawDur * 0.8) {
-          endSec = startSec + Math.round(rawDur / fineStep) * fineStep;
-        }
+      endSec = quantizeTime(rawEnd, bpm, settings.quantizeGrid);
+      // Never quantize a sustained note noticeably shorter than its sung vocal duration
+      const minPreservedDur = Math.max(minAllowedDur, rawDur * 0.86);
+      if (endSec - startSec < minPreservedDur) {
+        const steps = Math.max(1, Math.round(Math.max(rawDur, minAllowedDur) / stepSec));
+        endSec = startSec + steps * stepSec;
       }
-      if (endSec <= startSec) {
-        endSec = startSec + Math.max(minAllowedDur, fineStep);
+      if (endSec - startSec < minAllowedDur) {
+        endSec = startSec + minAllowedDur;
       }
     }
 
     startSec = Math.max(0, Number(startSec.toFixed(4)));
-    endSec = Math.max(startSec + 0.05, Number(endSec.toFixed(4)));
+    endSec = Math.max(startSec + minAllowedDur, Number(endSec.toFixed(4)));
 
     // Prevent overlap with previous note while preserving note length ratio
     if (notes.length > 0) {
       const prev = notes[notes.length - 1];
       if (startSec < prev.endSec) {
-        if (prev.endSec - startSec < 0.12 && startSec - prev.startSec >= 0.06) {
+        if (prev.endSec - startSec < 0.14 && startSec - prev.startSec >= minAllowedDur) {
           prev.endSec = startSec;
         } else {
           startSec = prev.endSec;
-          if (endSec <= startSec) {
-            endSec = Number((startSec + Math.max(0.06, rawDur)).toFixed(4));
+          if (endSec - startSec < minAllowedDur) {
+            endSec = Number((startSec + Math.max(minAllowedDur, rawDur * 0.9)).toFixed(4));
           }
         }
       }
@@ -1228,7 +1230,73 @@ export function segmentF0ToNotes(
     });
   }
 
+  // Post-segmentation consolidation: absorb tiny <115ms pitch-wobble/scoop fragments into adjacent sustained notes
+  notes = consolidateShortFragments(notes, minAllowedDur);
+
   return notes;
+}
+
+export function consolidateShortFragments(
+  inputNotes: UstNote[],
+  minAllowedDur = 0.085
+): UstNote[] {
+  if (inputNotes.length <= 1) return inputNotes;
+  const working = inputNotes.map((n) => ({ ...n })).sort((a, b) => a.startSec - b.startSec);
+  const fragThresh = Math.max(0.115, minAllowedDur * 1.15);
+
+  let changed = true;
+  let guard = 0;
+  while (changed && guard < 8) {
+    changed = false;
+    guard++;
+    const nextList: UstNote[] = [];
+
+    for (let i = 0; i < working.length; i++) {
+      const cur = working[i];
+      const curDur = cur.endSec - cur.startSec;
+
+      if (nextList.length > 0) {
+        const prev = nextList[nextList.length - 1];
+        const prevDur = prev.endSec - prev.startSec;
+        const gap = cur.startSec - prev.endSec;
+        const pitchDiff = Math.abs(cur.midi - prev.midi);
+
+        if (gap <= 0.06 && (curDur < fragThresh || prevDur < fragThresh) && pitchDiff <= 1) {
+          const mergedDurPrev = prevDur * (prev.confidence ?? 0.6);
+          const mergedDurCur = curDur * (cur.confidence ?? 0.6);
+          const domMidi = mergedDurPrev >= mergedDurCur ? prev.midi : cur.midi;
+          prev.endSec = Math.max(prev.endSec, cur.endSec);
+          prev.originalEndSec = prev.endSec;
+          prev.midi = domMidi;
+          prev.originalMidi = domMidi;
+          prev.frequencyHz = Number(midiToFreq(domMidi).toFixed(2));
+          prev.confidence = Number(Math.max(prev.confidence ?? 0.5, cur.confidence ?? 0.5).toFixed(2));
+          changed = true;
+          continue;
+        }
+      }
+
+      // Drop isolated weak micro-blips < 90ms
+      if (curDur < 0.09 && (cur.confidence ?? 0.5) < 0.58) {
+        const prevGap = nextList.length > 0 ? cur.startSec - nextList[nextList.length - 1].endSec : 99;
+        const nextGap = i + 1 < working.length ? working[i + 1].startSec - cur.endSec : 99;
+        if (prevGap > 0.08 && nextGap > 0.08) {
+          changed = true;
+          continue;
+        }
+      }
+
+      nextList.push(cur);
+    }
+
+    working.length = 0;
+    working.push(...nextList);
+  }
+
+  return working.map((n, idx) => ({
+    ...n,
+    id: `note-${idx + 1}-${Math.round(n.startSec * 1000)}`,
+  }));
 }
 
 export function computeWaveformPeaks(
@@ -1550,5 +1618,40 @@ export function findActiveVocalWindowsInRange(
 
   const pad = Math.min(0.15, (rangeEnd - rangeStart) * 0.08);
   return [{ startSec: rangeStart + pad, endSec: Math.max(rangeStart + pad + 0.1, rangeEnd - pad) }];
+}
+
+/**
+ * Summarizes detected vocal energy windows + F0 MIDI keyframes for multimodal AI cross-referencing.
+ */
+export function summarizeVocalPitchTimeline(
+  durationSec: number,
+  pitchFrames?: PitchFrame[],
+  pitchContour?: PitchContourPoint[],
+  vocalFlux?: { rms: Float32Array; frameRate: number }
+): {
+  activeWindows: Array<{ s: number; e: number; midi: number }>;
+  pitchKeyframes: Array<{ t: number; m: number }>;
+} {
+  const activeWindowsRaw = findActiveVocalWindowsInRange(0, durationSec, pitchFrames, vocalFlux);
+  const activeWindows = activeWindowsRaw.slice(0, 60).map((w) => ({
+    s: Number(w.startSec.toFixed(2)),
+    e: Number(w.endSec.toFixed(2)),
+    midi: sampleVocalPitchAtTime((w.startSec + w.endSec) / 2, pitchFrames, pitchContour, 60),
+  }));
+
+  const pitchKeyframes: Array<{ t: number; m: number }> = [];
+  if (pitchContour && pitchContour.length > 0) {
+    const stride = Math.max(1, Math.ceil(pitchContour.length / 160));
+    for (let i = 0; i < pitchContour.length; i += stride) {
+      const pt = pitchContour[i];
+      if (pt.midi > 0) {
+        pitchKeyframes.push({
+          t: Number(pt.timeSec.toFixed(2)),
+          m: Math.round(pt.midi),
+        });
+      }
+    }
+  }
+  return { activeWindows, pitchKeyframes };
 }
 
